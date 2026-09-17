@@ -1,0 +1,33 @@
+# Shared, referenced SLI.
+#
+# Unlike an inline indicator, this SLI is NOT owned by the SLO that references it.
+# Deleting examples/thanos/06-slo-prometheus-rule-evaluation.yaml leaves this object
+# in place -- that asymmetry is deliberate and is what verification gate V8 checks.
+#
+# Uses the bad/total path rather than good/total: OSKO derives good as (total - bad).
+apiVersion: openslo.com/v1
+kind: SLI
+metadata:
+  name: prometheus-rule-evaluation-success
+  namespace: monitoring
+spec:
+  description: Share of Prometheus rule evaluations completing without error
+  ratioMetric:
+    # Both series are monotonic counters, so rate() is correct. avg_over_time() on a
+    # counter yields its lifetime average and silently breaks fast-burn alerts.
+    counter: true
+    bad:
+      metricSource:
+        type: Thanos
+        metricSourceRef: thanos-infra-ds
+        spec:
+          # job scope is future-proofing: Thanos Ruler also exports prometheus_rule_*
+          # metrics. Once the ruler in 01-thanos-ruler.yaml is scraped, an unscoped
+          # query would fold OSKO's own rule evaluations into the SLI measuring them.
+          query: prometheus_rule_evaluation_failures_total{job="kube-prometheus-stack-prometheus"}
+    total:
+      metricSource:
+        type: Thanos
+        metricSourceRef: thanos-infra-ds
+        spec:
+          query: prometheus_rule_evaluations_total{job="kube-prometheus-stack-prometheus"}

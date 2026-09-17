@@ -1,0 +1,64 @@
+# SLO 2: Thanos Query latency. Inline SLI, histogram bucket ratio.
+#
+# THIS SLO IS DELIBERATELY UNREALISTIC AND WILL PAGE.
+#
+# Every other signal on the reference cluster sits at exactly 1.0, so without this
+# one the whole set would read 100% forever and the alerting path -- the entire point
+# of Thanos backend support -- would go unproven.
+#
+#   live SLI  0.8945   (le=0.01)
+#   target    0.99
+#   burn      (1 - 0.8945) / (1 - 0.99) = 10.55x
+#   tiers     6x, 3x, 1x  ->  P2, P3, P4.  Does NOT reach 14.4x, so no P1.
+#
+# Retarget before copying this into anything you rely on. Raising the target to
+# 0.999 pushes burn to ~105x and adds a P1; lowering to 0.95 drops it to ~2.11x
+# and fires P4 only.
+apiVersion: openslo.com/v1
+kind: SLO
+metadata:
+  name: thanos-query-latency
+  namespace: monitoring
+  labels:
+    label.osko.dev/domain: observability
+    label.osko.dev/system: monitoring
+    label.osko.dev/team: platform
+    label.osko.dev/service: thanos-query
+  annotations:
+    osko.dev/datasourceRef: thanos-infra-ds
+    osko.dev/magicAlerting: "true"
+spec:
+  description: >-
+    99% of Thanos Query range queries complete in under 10ms. Deliberately
+    unrealistic: chosen so the error budget burns at ~10.55x and exercises the
+    P2/P3/P4 alert tiers. Live SLI at authoring time was 0.8945.
+  service: thanos-query
+  budgetingMethod: Occurrences
+  indicator:
+    metadata:
+      name: thanos-query-latency
+    spec:
+      ratioMetric:
+        counter: true
+        good:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              # le="0.01" is an exact bucket boundary on this histogram. The verified
+              # set is 0.001, 0.01, 0.1, 0.3, 0.6, 1.0, 3.0, 6.0, 20.0, 30.0, 60.0,
+              # 120.0, 240.0, 360.0, +Inf. A mismatched le string selects nothing and
+              # fails silently.
+              query: http_request_duration_seconds_bucket{job="thanos-query",handler="query_range",le="0.01"}
+        total:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              query: http_request_duration_seconds_count{job="thanos-query",handler="query_range"}
+  objectives:
+    - target: "0.99"
+      displayName: 99% of range queries under 10ms
+  timeWindow:
+    - duration: 28d
+      isRolling: true

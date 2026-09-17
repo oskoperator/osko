@@ -1,0 +1,49 @@
+# Operator-managed Thanos Ruler.
+#
+# Thanos Ruler has no rule-write API, so OSKO never pushes to it. Instead OSKO
+# generates PrometheusRule objects and prometheus-operator renders them into rule
+# files for this ruler. Only the monitoring.coreos.com/v1 ThanosRuler CRD does that
+# discovery -- a Bitnami-chart ruler mounting a static ConfigMap cannot.
+#
+# Applying this causes prometheus-operator to create a headless Service named
+# thanos-ruler-operated with ports web/10902 and grpc/10901. Thanos Query must be
+# pointed at that Service, see the README.
+apiVersion: monitoring.coreos.com/v1
+kind: ThanosRuler
+metadata:
+  name: thanos-ruler
+  namespace: monitoring
+spec:
+  image: quay.io/thanos/thanos:v0.37.2
+  # A null ruleSelector matches NO objects. This field must be set.
+  ruleSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: osko
+  # When unspecified, discovery is limited to this ThanosRuler's own namespace.
+  # Set to {} so SLOs added in other namespaces later are picked up without edits.
+  ruleNamespaceSelector: {}
+  queryConfig:
+    name: thanos-ruler-query-config
+    key: query.yaml
+  alertmanagersUrl:
+    - http://kube-prometheus-stack-alertmanager.monitoring.svc.cluster.local:9093
+  # Required, not optional: OSKO's recording rules must ship to object storage or
+  # the long-window reads have nothing behind them.
+  objectStorageConfig:
+    name: thanos-objstore-secret
+    key: objstore.yml
+  evaluationInterval: 1m
+---
+# A ThanosRuler needs at least one Query API server. The operator does not validate
+# this Secret's contents, so a malformed query.yaml surfaces only as a crashing pod.
+apiVersion: v1
+kind: Secret
+metadata:
+  # Must live in the same namespace as the ThanosRuler above.
+  name: thanos-ruler-query-config
+  namespace: monitoring
+stringData:
+  query.yaml: |-
+    - static_configs:
+        - dnssrv+_http._tcp.thanos-query.monitoring.svc.cluster.local
+      scheme: http

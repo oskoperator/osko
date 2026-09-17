@@ -1,0 +1,49 @@
+# SLO 4: Prometheus rule group scheduling. Inline SLI, bad/total path.
+#
+# Healthy control: prometheus_rule_group_iterations_missed_total is 0 on the
+# reference cluster, so this sits at 1.0 and never pages.
+#
+# Missed iterations are a real Prometheus failure mode -- a rule group that cannot
+# finish within its interval silently falls behind -- so this is a meaningful SLI
+# even while it reads 1.0.
+apiVersion: openslo.com/v1
+kind: SLO
+metadata:
+  name: prometheus-rule-group-scheduling
+  namespace: monitoring
+  labels:
+    label.osko.dev/domain: observability
+    label.osko.dev/system: monitoring
+    label.osko.dev/team: platform
+    label.osko.dev/service: prometheus
+  annotations:
+    osko.dev/datasourceRef: thanos-infra-ds
+    osko.dev/magicAlerting: "true"
+spec:
+  description: 99.9% of Prometheus rule group iterations run on schedule
+  service: prometheus
+  budgetingMethod: Occurrences
+  indicator:
+    metadata:
+      name: prometheus-rule-group-scheduling
+    spec:
+      ratioMetric:
+        counter: true
+        bad:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              query: prometheus_rule_group_iterations_missed_total{job="kube-prometheus-stack-prometheus"}
+        total:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              query: prometheus_rule_group_iterations_total{job="kube-prometheus-stack-prometheus"}
+  objectives:
+    - target: "0.999"
+      displayName: 99.9% of rule group iterations on schedule
+  timeWindow:
+    - duration: 28d
+      isRolling: true

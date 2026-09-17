@@ -1,0 +1,32 @@
+# Metamonitoring, re-homed from the Bitnami Thanos ruler's static ConfigMap.
+#
+# absent() needs no historical data, so this belongs in Prometheus rather than a
+# Thanos ruler. Keeping it here lets the ThanosRuler's ruleSelector stay a clean
+# single-label match on app.kubernetes.io/managed-by: osko.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: thanos-metamonitoring
+  namespace: monitoring
+  labels:
+    # Matches the existing Prometheus ruleSelector:
+    #   matchLabels: {release: kube-prometheus-stack}
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: metamonitoring
+      rules:
+        - alert: PrometheusDown
+          # The original Bitnami rule used up{prometheus="monitoring/prometheus-operator"}.
+          # The Prometheus CR has no externalLabels, so a "prometheus" label is not
+          # guaranteed to exist at all -- which is likely why that alert fired forever.
+          # job="kube-prometheus-stack-prometheus" is verified present on this cluster.
+          expr: absent(up{job="kube-prometheus-stack-prometheus"})
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Prometheus is not being scraped
+            description: >-
+              No up series exists for job="kube-prometheus-stack-prometheus",
+              meaning Prometheus is down or its self-scrape target has vanished.

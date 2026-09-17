@@ -1,0 +1,51 @@
+# SLO 1: Thanos Query availability. Inline SLI, good/total path.
+#
+# Healthy control: on the reference cluster this SLI sits at exactly 1.0 (only
+# code=200 exists over 24h), so it burns no budget and must never page. Its job in
+# this set is to prove that healthy SLOs stay quiet.
+apiVersion: openslo.com/v1
+kind: SLO
+metadata:
+  name: thanos-query-availability
+  namespace: monitoring
+  labels:
+    # label.osko.dev/* labels are copied onto the generated PrometheusRule and onto
+    # the burn-rate alert labels.
+    label.osko.dev/domain: observability
+    label.osko.dev/system: monitoring
+    label.osko.dev/team: platform
+    label.osko.dev/service: thanos-query
+  annotations:
+    osko.dev/datasourceRef: thanos-infra-ds
+    # On a thanos backend this does NOT create an AlertManagerConfig and emits a
+    # MagicAlertingUnsupported warning per reconcile. It still splits the generated
+    # rules into _recording and _alert groups, which is why it is set.
+    osko.dev/magicAlerting: "true"
+spec:
+  description: 99.5% of Thanos Query API requests do not return a server error
+  service: thanos-query
+  budgetingMethod: Occurrences
+  indicator:
+    metadata:
+      name: thanos-query-availability
+    spec:
+      ratioMetric:
+        counter: true
+        good:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              query: http_requests_total{job="thanos-query",handler=~"query|query_range",code!~"5.."}
+        total:
+          metricSource:
+            type: Thanos
+            metricSourceRef: thanos-infra-ds
+            spec:
+              query: http_requests_total{job="thanos-query",handler=~"query|query_range"}
+  objectives:
+    - target: "0.995"
+      displayName: 99.5% of queries served without a 5xx
+  timeWindow:
+    - duration: 28d
+      isRolling: true

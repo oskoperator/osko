@@ -1,0 +1,37 @@
+# SLO 3: Prometheus rule evaluation. REFERENCED SLI, bad/total path.
+#
+# The only SLO in this set using indicatorRef rather than an inline indicator. The
+# SLI it points at (03-sli-prometheus-rule-evaluation.yaml) is shared and survives
+# deletion of this SLO -- referenced resources are not owned.
+#
+# Healthy control: prometheus_rule_evaluation_failures_total is 0 on the reference
+# cluster, so this sits at 1.0 and never pages.
+#
+# Both Prometheus SLOs measure the rule engine because that is genuinely all this
+# Prometheus does: prometheus_http_requests_total for the query handlers is flat
+# zero, so an availability SLO here would measure nothing.
+apiVersion: openslo.com/v1
+kind: SLO
+metadata:
+  name: prometheus-rule-evaluation
+  namespace: monitoring
+  labels:
+    label.osko.dev/domain: observability
+    label.osko.dev/system: monitoring
+    label.osko.dev/team: platform
+    label.osko.dev/service: prometheus
+  annotations:
+    osko.dev/datasourceRef: thanos-infra-ds
+    osko.dev/magicAlerting: "true"
+spec:
+  description: 99.9% of Prometheus rule evaluations complete without error
+  service: prometheus
+  budgetingMethod: Occurrences
+  # Referenced, not inline: this SLI is shared and survives deletion of this SLO.
+  indicatorRef: prometheus-rule-evaluation-success
+  objectives:
+    - target: "0.999"
+      displayName: 99.9% of rule evaluations succeed
+  timeWindow:
+    - duration: 28d
+      isRolling: true

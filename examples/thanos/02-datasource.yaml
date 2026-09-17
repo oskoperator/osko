@@ -1,0 +1,23 @@
+# Thanos Datasource.
+#
+# Must live in the same namespace as the SLOs referencing it: the SLO controller
+# resolves the osko.dev/datasourceRef annotation against the SLO's own namespace.
+#
+# The readiness probe is an instant `up` query against the address below. Thanos
+# serves the Prometheus HTTP API at the root, so no /prometheus suffix is added
+# (unlike Mimir and Cortex).
+apiVersion: openslo.com/v1
+kind: Datasource
+metadata:
+  name: thanos-infra-ds
+  namespace: monitoring
+spec:
+  type: thanos
+  description: Thanos Query Frontend backing dev-v2 infrastructure SLOs
+  connectionDetails:
+    # Flat osko/v1alpha1 shape -- address / targetTenant / sourceTenants.
+    # Deliberately no targetTenant: this Thanos has no tenancy enforcement, and the
+    # field would add a THANOS-TENANT header nothing reads.
+    # Deliberately no sourceTenants: it has no Thanos equivalent and emits a
+    # SourceTenantsIgnored warning.
+    address: http://thanos-query-frontend.monitoring.svc.cluster.local:9090

@@ -85,13 +85,28 @@ Replace `devel/dashboards/jsonnetfile.json` with:
 
 - [ ] **Step 2: Re-vendor**
 
+The Makefile targets that install `jb` do not exist yet — they arrive in Steps 5-7 — so
+install it directly for this one step:
+
 ```bash
-cd devel/dashboards
-rm -f jsonnetfile.lock.json
-jb install
+GOBIN=$(pwd)/bin go install github.com/jsonnet-bundler/jsonnet-bundler/cmd/jb@v0.6.0
+cd devel/dashboards && ../../bin/jb install
 ```
 
-Expected: `vendor/github.com/grafana/grafonnet/` exists and a fresh `jsonnetfile.lock.json` is written. If `jb` is missing, run `make dashboards` first — it installs it.
+`jb install` regenerates `jsonnetfile.lock.json` from `jsonnetfile.json`, so the stale
+`grafonnet-lib` entry is replaced. **Do not delete the lock file** — this repo's tooling
+policy denies `rm` on repository files.
+
+Verify:
+
+```bash
+jq -r '.dependencies[].source.git.remote' devel/dashboards/jsonnetfile.lock.json
+ls devel/dashboards/vendor/github.com/grafana/grafonnet/
+```
+
+Expected: `https://github.com/grafana/grafonnet.git`, and a populated vendor directory. If
+the lock still names `grafonnet-lib`, run `git rm devel/dashboards/jsonnetfile.lock.json`
+and re-run `jb install`.
 
 - [ ] **Step 3: Add the Grafonnet re-export**
 
@@ -104,12 +119,15 @@ Create `devel/dashboards/g.libsonnet`:
 import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet'
 ```
 
-- [ ] **Step 4: Add a smoke dashboard that proves the toolchain works**
+- [ ] **Step 4: Stage a smoke dashboard outside the repo**
 
-Create `devel/dashboards/smoke.jsonnet`:
+This proves the toolchain renders before any real dashboard exists. It lives in the temp
+directory, not the repo, because the repo's tooling policy denies `rm` on repository files
+and a transient artifact must never need cleaning up in-tree.
 
-```jsonnet
-local g = import './g.libsonnet';
+```bash
+cat > "${TMPDIR:-/tmp}/osko-smoke.jsonnet" <<'EOF'
+local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 
 g.dashboard.new('grafonnet smoke test')
 + g.dashboard.withUid('osko-smoke')
@@ -120,7 +138,11 @@ g.dashboard.new('grafonnet smoke test')
   ])
   + g.panel.timeSeries.panelOptions.withGridPos(8, 24, 0, 0),
 ])
+EOF
 ```
+
+It imports the vendored path directly rather than `./g.libsonnet`, so it resolves from
+outside the dashboard directory via the `-J` flag in Step 8.
 
 - [ ] **Step 5: Add the Makefile tool declarations**
 
@@ -165,6 +187,7 @@ DASHBOARD_DIR ?= devel/dashboards
 dashboards: $(JSONNET) $(JB) ## Render Grafana dashboards from Jsonnet sources.
 	cd $(DASHBOARD_DIR) && $(JB) install
 	@for f in $(DASHBOARD_DIR)/*.jsonnet; do \
+		[ -e "$$f" ] || continue; \
 		echo "rendering $$f"; \
 		$(JSONNET) -J $(DASHBOARD_DIR)/vendor "$$f" > "$${f%.jsonnet}.json"; \
 	done
@@ -175,6 +198,7 @@ dashboards-check: $(JSONNET) $(JB) ## Fail if committed dashboard JSON differs f
 	@tmp=$$(mktemp -d); \
 	status=0; \
 	for f in $(DASHBOARD_DIR)/*.jsonnet; do \
+		[ -e "$$f" ] || continue; \
 		$(JSONNET) -J $(DASHBOARD_DIR)/vendor "$$f" > "$$tmp/$$(basename $${f%.jsonnet}).json"; \
 		if ! diff -u "$${f%.jsonnet}.json" "$$tmp/$$(basename $${f%.jsonnet}).json"; then \
 			echo "drift: $${f%.jsonnet}.json is stale, run 'make dashboards'"; \
@@ -188,6 +212,7 @@ dashboards-check: $(JSONNET) $(JB) ## Fail if committed dashboard JSON differs f
 dashboards-test: $(JSONNET) $(JB) ## Run Jsonnet unit tests for the dashboard library.
 	cd $(DASHBOARD_DIR) && $(JB) install
 	@for f in $(DASHBOARD_DIR)/lib/*_test.jsonnet; do \
+		[ -e "$$f" ] || continue; \
 		echo "testing $$f"; \
 		$(JSONNET) -J $(DASHBOARD_DIR)/vendor "$$f" > /dev/null; \
 	done
@@ -196,24 +221,27 @@ dashboards-test: $(JSONNET) $(JB) ## Run Jsonnet unit tests for the dashboard li
 
 Note the `dashboards-test` loop relies on jsonnet exiting non-zero when an assertion fails, which is why the test file uses `error` rather than returning `false`.
 
-- [ ] **Step 8: Verify the toolchain end to end, then remove the smoke file**
+- [ ] **Step 8: Verify the toolchain end to end**
+
+`make dashboards` installs both tools into `./bin` and runs `jb install`. With no dashboards
+in the directory yet, its render loop is a no-op — that is what the `[ -e "$$f" ]` guard is
+for.
 
 ```bash
 make dashboards
-jq -r '.title, .uid' devel/dashboards/smoke.json
+./bin/jsonnet -J devel/dashboards/vendor "${TMPDIR:-/tmp}/osko-smoke.jsonnet" | jq -r '.title, .uid'
 ```
 
-Expected: `grafonnet smoke test` and `osko-smoke`. If jsonnet errors with `RUNTIME ERROR: couldn't open import`, the vendor path is wrong — re-check Step 2.
+Expected: `grafonnet smoke test` then `osko-smoke`. If jsonnet errors with
+`RUNTIME ERROR: couldn't open import`, the vendor directory is wrong — re-check Step 2.
 
-Then:
+The smoke file lives in the temp directory, so there is nothing to clean up in the repo.
 
 ```bash
-git rm -f --ignore-unmatch devel/dashboards/smoke.jsonnet devel/dashboards/smoke.json
-rm -f devel/dashboards/smoke.jsonnet devel/dashboards/smoke.json
 make dashboards-check
 ```
 
-Expected: `dashboards-check` exits 0 with no output (no dashboards yet).
+Expected: exit 0, no output (no dashboards committed yet).
 
 - [ ] **Step 9: Commit**
 
@@ -1262,9 +1290,13 @@ make dashboards-check && make dashboards-test
 
 Expected: both exit 0.
 
-- [ ] **Step 6: Remove the stray root artifact**
+- [ ] **Step 6: Flag the stray root artifact for the repository owner**
 
-An untracked, empty `slo-performance-dashboard-improved.json` sits in the repository root, left over from an earlier render. It is untracked so `git rm` cannot reach it:
+An untracked, empty `slo-performance-dashboard-improved.json` sits in the repository root,
+left over from an earlier render. It is untracked, so `git rm` cannot reach it, and this
+repo's tooling policy denies `rm` on repository files. Do not work around that with `mv`.
+
+Report it in the task report for the owner to remove by hand:
 
 ```bash
 rm slo-performance-dashboard-improved.json

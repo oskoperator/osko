@@ -9,7 +9,7 @@
                "uid": "$datasource"
             },
             "enable": true,
-            "expr": "ALERTS{alertname=~\".*_alert_.*\", slo_name=~\"$slo_name\", alertstate=\"firing\"}",
+            "expr": "ALERTS{alertname=~\".*_alert_.*\", slo_name=~\"${slo_name:regex}\", alertstate=\"firing\"}",
             "iconColor": "red",
             "name": "SLO Alerts",
             "tagKeys": "alertname,severity",
@@ -109,7 +109,7 @@
          },
          "targets": [
             {
-               "expr": "osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} >= bool on(slo_name, service, namespace) group_left() osko_slo_target{slo_name=~\"$slo_name\", service=~\"$service\"}",
+               "expr": "osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} >= bool on(slo_name, service, namespace) group_left() osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\"}",
                "instant": true,
                "legendFormat": "SLO Compliance"
             }
@@ -163,7 +163,7 @@
          },
          "targets": [
             {
-               "expr": "osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} * 100",
+               "expr": "osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} * 100",
                "instant": true,
                "legendFormat": "SLI Success Rate"
             }
@@ -204,7 +204,7 @@
          },
          "targets": [
             {
-               "expr": "osko_slo_target{slo_name=~\"$slo_name\", service=~\"$service\"} * 100",
+               "expr": "osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\"} * 100",
                "instant": true,
                "legendFormat": "SLO Target"
             }
@@ -263,7 +263,7 @@
          },
          "targets": [
             {
-               "expr": "clamp_min((1 - osko_error_budget_burn_rate{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"}) * 100, 0)",
+               "expr": "clamp_min((1 - osko_error_budget_burn_rate{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"}) * 100, 0)",
                "instant": true,
                "legendFormat": "Error Budget Remaining"
             }
@@ -358,11 +358,11 @@
          },
          "targets": [
             {
-               "expr": "osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} * 100",
+               "expr": "osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} * 100",
                "legendFormat": "SLI Success Rate"
             },
             {
-               "expr": "osko_slo_target{slo_name=~\"$slo_name\", service=~\"$service\"} * 100",
+               "expr": "osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\"} * 100",
                "legendFormat": "SLO Target"
             }
          ],
@@ -412,7 +412,7 @@
          },
          "targets": [
             {
-               "expr": "clamp_min((1 - osko_error_budget_burn_rate{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"}) * 100, 0)",
+               "expr": "clamp_min((1 - osko_error_budget_burn_rate{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"}) * 100, 0)",
                "legendFormat": "Error Budget Remaining ({{window}})"
             }
          ],
@@ -555,7 +555,7 @@
          },
          "targets": [
             {
-               "expr": "osko_error_budget_burn_rate{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"}",
+               "expr": "osko_error_budget_burn_rate{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"}",
                "legendFormat": "Current Burn Rate"
             },
             {
@@ -644,11 +644,11 @@
          },
          "targets": [
             {
-               "expr": "osko_sli_total{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} * on(slo_name, service, namespace, window) osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"}",
+               "expr": "osko_sli_total{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} * on(slo_name, service, namespace, window) osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"}",
                "legendFormat": "Good Events"
             },
             {
-               "expr": "osko_sli_total{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} * on(slo_name, service, namespace, window) (1 - osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"})",
+               "expr": "osko_sli_total{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} * on(slo_name, service, namespace, window) (1 - osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"})",
                "legendFormat": "Bad Events"
             }
          ],
@@ -718,7 +718,7 @@
          },
          "targets": [
             {
-               "expr": "osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\", window=~\"$window\"} * 100",
+               "expr": "osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\", window=~\"${window:regex}\"} * 100",
                "format": "table",
                "instant": true
             }
@@ -776,19 +776,19 @@
             "type": "datasource"
          },
          {
-            "allValue": null,
+            "allValue": ".*",
             "current": { },
             "datasource": "${datasource}",
             "hide": 0,
             "includeAll": true,
-            "label": "SLO",
-            "multi": false,
-            "name": "slo_name",
+            "label": "Domain",
+            "multi": true,
+            "name": "domain",
             "options": [ ],
-            "query": "label_values(osko_slo_target,slo_name)",
+            "query": "label_values(osko_slo_target,domain)",
             "refresh": 1,
             "regex": "",
-            "sort": 0,
+            "sort": 1,
             "tagValuesQuery": "",
             "tags": [ ],
             "tagsQuery": "",
@@ -796,19 +796,79 @@
             "useTags": false
          },
          {
-            "allValue": null,
+            "allValue": ".*",
+            "current": { },
+            "datasource": "${datasource}",
+            "hide": 0,
+            "includeAll": true,
+            "label": "System",
+            "multi": true,
+            "name": "system",
+            "options": [ ],
+            "query": "label_values(osko_slo_target{domain=~\"${domain:regex}\"},system)",
+            "refresh": 1,
+            "regex": "",
+            "sort": 1,
+            "tagValuesQuery": "",
+            "tags": [ ],
+            "tagsQuery": "",
+            "type": "query",
+            "useTags": false
+         },
+         {
+            "allValue": ".*",
+            "current": { },
+            "datasource": "${datasource}",
+            "hide": 0,
+            "includeAll": true,
+            "label": "Team",
+            "multi": true,
+            "name": "team",
+            "options": [ ],
+            "query": "label_values(osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\"},team)",
+            "refresh": 1,
+            "regex": "",
+            "sort": 1,
+            "tagValuesQuery": "",
+            "tags": [ ],
+            "tagsQuery": "",
+            "type": "query",
+            "useTags": false
+         },
+         {
+            "allValue": ".*",
+            "current": { },
+            "datasource": "${datasource}",
+            "hide": 0,
+            "includeAll": true,
+            "label": "Namespace",
+            "multi": true,
+            "name": "namespace",
+            "options": [ ],
+            "query": "label_values(osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\"},namespace)",
+            "refresh": 1,
+            "regex": "",
+            "sort": 1,
+            "tagValuesQuery": "",
+            "tags": [ ],
+            "tagsQuery": "",
+            "type": "query",
+            "useTags": false
+         },
+         {
+            "allValue": ".*",
             "current": { },
             "datasource": "${datasource}",
             "hide": 0,
             "includeAll": true,
             "label": "Service",
-            "multi": false,
+            "multi": true,
             "name": "service",
             "options": [ ],
-            "query": "label_values(osko_slo_target{slo_name=~\"$slo_name\"},service)",
+            "query": "label_values(osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\"},service)",
             "refresh": 1,
             "regex": "",
-            "sort": 0,
+            "sort": 1,
             "tagValuesQuery": "",
             "tags": [ ],
             "tagsQuery": "",
@@ -816,19 +876,39 @@
             "useTags": false
          },
          {
-            "allValue": null,
+            "allValue": ".*",
+            "current": { },
+            "datasource": "${datasource}",
+            "hide": 0,
+            "includeAll": true,
+            "label": "SLO",
+            "multi": true,
+            "name": "slo_name",
+            "options": [ ],
+            "query": "label_values(osko_slo_target{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\"},slo_name)",
+            "refresh": 1,
+            "regex": "",
+            "sort": 1,
+            "tagValuesQuery": "",
+            "tags": [ ],
+            "tagsQuery": "",
+            "type": "query",
+            "useTags": false
+         },
+         {
+            "allValue": ".*",
             "current": { },
             "datasource": "${datasource}",
             "hide": 0,
             "includeAll": true,
             "label": "Window",
-            "multi": false,
+            "multi": true,
             "name": "window",
             "options": [ ],
-            "query": "label_values(osko_sli_measurement{slo_name=~\"$slo_name\", service=~\"$service\"},window)",
+            "query": "label_values(osko_sli_measurement{domain=~\"${domain:regex}\", system=~\"${system:regex}\", team=~\"${team:regex}\", namespace=~\"${namespace:regex}\", service=~\"${service:regex}\", slo_name=~\"${slo_name:regex}\"},window)",
             "refresh": 1,
             "regex": "",
-            "sort": 0,
+            "sort": 1,
             "tagValuesQuery": "",
             "tags": [ ],
             "tagsQuery": "",

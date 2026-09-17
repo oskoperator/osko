@@ -3,7 +3,34 @@ local dashboard = grafana.dashboard;
 local template = grafana.template;
 local row = grafana.row;
 
-// Template variables with All options and cascading filters
+// Cascading filters, ordered widest to narrowest: each variable's query is
+// scoped by every variable above it, so picking a domain narrows the systems on
+// offer, and so on down to the window.
+//
+// Every variable is multi-select. That forces `${var:regex}` interpolation in
+// the matchers below: plain `$var` renders a bare comma-joined list, which stops
+// matching as soon as a second value is chosen. allValue='.*' keeps All cheap
+// instead of expanding to every known value.
+local domainSel = 'domain=~"${domain:regex}"';
+local systemSel = domainSel + ', system=~"${system:regex}"';
+local teamSel = systemSel + ', team=~"${team:regex}"';
+local namespaceSel = teamSel + ', namespace=~"${namespace:regex}"';
+local serviceSel = namespaceSel + ', service=~"${service:regex}"';
+local baseSelector = serviceSel + ', slo_name=~"${slo_name:regex}"';
+local windowSelector = baseSelector + ', window=~"${window:regex}"';
+
+local filterVar(name, label, query) = template.new(
+  name,
+  '${datasource}',
+  query,
+  label=label,
+  allValues='.*',
+  refresh='load',
+  includeAll=true,
+  multi=true,
+  sort=1,
+);
+
 local templates = [
   template.datasource(
     'datasource',
@@ -11,33 +38,13 @@ local templates = [
     null,
     hide='label',
   ),
-  template.new(
-    'slo_name',
-    '${datasource}',
-    'label_values(osko_slo_target,slo_name)',
-    label='SLO',
-    refresh='load',
-    includeAll=true,
-    multi=false,
-  ),
-  template.new(
-    'service',
-    '${datasource}',
-    'label_values(osko_slo_target{slo_name=~"$slo_name"},service)',
-    label='Service',
-    refresh='load',
-    includeAll=true,
-    multi=false,
-  ),
-  template.new(
-    'window',
-    '${datasource}',
-    'label_values(osko_sli_measurement{slo_name=~"$slo_name", service=~"$service"},window)',
-    label='Window',
-    refresh='load',
-    includeAll=true,
-    multi=false,
-  ),
+  filterVar('domain', 'Domain', 'label_values(osko_slo_target,domain)'),
+  filterVar('system', 'System', 'label_values(osko_slo_target{' + domainSel + '},system)'),
+  filterVar('team', 'Team', 'label_values(osko_slo_target{' + systemSel + '},team)'),
+  filterVar('namespace', 'Namespace', 'label_values(osko_slo_target{' + teamSel + '},namespace)'),
+  filterVar('service', 'Service', 'label_values(osko_slo_target{' + namespaceSel + '},service)'),
+  filterVar('slo_name', 'SLO', 'label_values(osko_slo_target{' + serviceSel + '},slo_name)'),
+  filterVar('window', 'Window', 'label_values(osko_sli_measurement{' + baseSelector + '},window)'),
 ];
 
 // ============ ROW 1: SLO STATUS OVERVIEW ============
@@ -84,7 +91,7 @@ local compliancePanel = {
     graphMode: 'none',
   },
   targets: [{
-    expr: 'osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"} >= bool on(slo_name, service, namespace) group_left() osko_slo_target{slo_name=~"$slo_name", service=~"$service"}',
+    expr: 'osko_sli_measurement{' + windowSelector + '} >= bool on(slo_name, service, namespace) group_left() osko_slo_target{' + baseSelector + '}',
     instant: true,
     legendFormat: 'SLO Compliance',
   }],
@@ -125,7 +132,7 @@ local sliStatusPanel = {
     graphMode: 'area',
   },
   targets: [{
-    expr: 'osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"} * 100',
+    expr: 'osko_sli_measurement{' + windowSelector + '} * 100',
     instant: true,
     legendFormat: 'SLI Success Rate',
   }],
@@ -155,7 +162,7 @@ local sloTargetPanel = {
     graphMode: 'none',
   },
   targets: [{
-    expr: 'osko_slo_target{slo_name=~"$slo_name", service=~"$service"} * 100',
+    expr: 'osko_slo_target{' + baseSelector + '} * 100',
     instant: true,
     legendFormat: 'SLO Target',
   }],
@@ -197,7 +204,7 @@ local errorBudgetPanel = {
     minVizHeight: 0,
   },
   targets: [{
-    expr: 'clamp_min((1 - osko_error_budget_burn_rate{slo_name=~"$slo_name", service=~"$service", window=~"$window"}) * 100, 0)',
+    expr: 'clamp_min((1 - osko_error_budget_burn_rate{' + windowSelector + '}) * 100, 0)',
     instant: true,
     legendFormat: 'Error Budget Remaining',
   }],
@@ -257,11 +264,11 @@ local sliTrendPanel = {
   },
   targets: [
     {
-      expr: 'osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"} * 100',
+      expr: 'osko_sli_measurement{' + windowSelector + '} * 100',
       legendFormat: 'SLI Success Rate',
     },
     {
-      expr: 'osko_slo_target{slo_name=~"$slo_name", service=~"$service"} * 100',
+      expr: 'osko_slo_target{' + baseSelector + '} * 100',
       legendFormat: 'SLO Target',
     },
   ],
@@ -301,7 +308,7 @@ local burndownPanel = {
     tooltip: { mode: 'multi', sort: 'none' },
   },
   targets: [{
-    expr: 'clamp_min((1 - osko_error_budget_burn_rate{slo_name=~"$slo_name", service=~"$service", window=~"$window"}) * 100, 0)',
+    expr: 'clamp_min((1 - osko_error_budget_burn_rate{' + windowSelector + '}) * 100, 0)',
     legendFormat: 'Error Budget Remaining ({{window}})',
   }],
   title: 'Error Budget Burndown',
@@ -378,7 +385,7 @@ local burnRatePanel = {
   },
   targets: [
     {
-      expr: 'osko_error_budget_burn_rate{slo_name=~"$slo_name", service=~"$service", window=~"$window"}',
+      expr: 'osko_error_budget_burn_rate{' + windowSelector + '}',
       legendFormat: 'Current Burn Rate',
     },
     {
@@ -438,11 +445,11 @@ local eventsSummaryPanel = {
   },
   targets: [
     {
-      expr: 'osko_sli_total{slo_name=~"$slo_name", service=~"$service", window=~"$window"} * on(slo_name, service, namespace, window) osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"}',
+      expr: 'osko_sli_total{' + windowSelector + '} * on(slo_name, service, namespace, window) osko_sli_measurement{' + windowSelector + '}',
       legendFormat: 'Good Events',
     },
     {
-      expr: 'osko_sli_total{slo_name=~"$slo_name", service=~"$service", window=~"$window"} * on(slo_name, service, namespace, window) (1 - osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"})',
+      expr: 'osko_sli_total{' + windowSelector + '} * on(slo_name, service, namespace, window) (1 - osko_sli_measurement{' + windowSelector + '})',
       legendFormat: 'Bad Events',
     },
   ],
@@ -491,7 +498,7 @@ local sloComparisonPanel = {
     sortBy: [{ displayName: 'SLI Value', desc: true }],
   },
   targets: [{
-    expr: 'osko_sli_measurement{slo_name=~"$slo_name", service=~"$service", window=~"$window"} * 100',
+    expr: 'osko_sli_measurement{' + windowSelector + '} * 100',
     format: 'table',
     instant: true,
   }],
@@ -564,7 +571,7 @@ dashboard.new(
         enable: true,
         iconColor: 'red',
         name: 'SLO Alerts',
-        expr: 'ALERTS{alertname=~".*_alert_.*", slo_name=~"$slo_name", alertstate="firing"}',
+        expr: 'ALERTS{alertname=~".*_alert_.*", slo_name=~"${slo_name:regex}", alertstate="firing"}',
         tagKeys: 'alertname,severity',
         textFormat: '{{ alertname }} - {{ severity }}',
         titleFormat: 'SLO Alert',

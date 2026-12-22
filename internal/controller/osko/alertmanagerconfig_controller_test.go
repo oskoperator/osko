@@ -9,8 +9,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
 	oskov1alpha1 "github.com/oskoperator/osko/api/osko/v1alpha1"
 )
 
@@ -118,4 +122,90 @@ func TestFindObjectsForSecret(t *testing.T) {
 			assert.ElementsMatch(t, tt.want, names)
 		})
 	}
+}
+
+func tenantAMC(namespace, secretNamespace string) *oskov1alpha1.AlertManagerConfig {
+	config := amc("alerting", namespace, "config", secretNamespace)
+	config.Annotations = map[string]string{"osko.dev/datasourceRef": "ds"}
+	return config
+}
+
+func tenantObjects(namespace, address, tenant string) []client.Object {
+	secret := secretNamed("config", namespace)
+	secret.Data = map[string][]byte{"alertmanager.yaml": []byte("route: {receiver: " + namespace + "}")}
+	return []client.Object{
+		tenantAMC(namespace, ""),
+		secret,
+		&openslov1.Datasource{
+			ObjectMeta: metav1.ObjectMeta{Name: "ds", Namespace: namespace},
+			Spec: openslov1.DatasourceSpec{Type: "mimir", ConnectionDetails: oskov1alpha1.ConnectionDetails{
+				Address: address, TargetTenant: tenant,
+			}},
+		},
+	}
+}
+
+func newAMCReconciler(t *testing.T, objs ...client.Object) (*AlertManagerConfigReconciler, func(namespace string) error) {
+	c := mimirTestClient(t, objs...)
+	r := &AlertManagerConfigReconciler{Client: c, Scheme: c.Scheme(), Recorder: record.NewFakeRecorder(100)}
+	return r, func(namespace string) error {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKey{Namespace: namespace, Name: "alerting"}})
+		return err
+	}
+}
+
+func TestAlertManagerConfigDeletesOnlyItsOwnTenant(t *testing.T) {
+	mimir := newFakeMimir(t)
+	r, reconcile := newAMCReconciler(t, append(tenantObjects("a", mimir.URL, "tenant-a"), tenantObjects("b", mimir.URL, "tenant-b")...)...)
+	require.NoError(t, reconcile("a"))
+	require.NoError(t, reconcile("b"))
+
+	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
+	require.NoError(t, reconcile("a"))
+	assert.Equal(t, []string{"tenant-b"}, mimir.tenantsWithAlertmanager())
+}
+
+func TestAlertManagerConfigKeepsASharedTenant(t *testing.T) {
+	mimir := newFakeMimir(t)
+	r, reconcile := newAMCReconciler(t, append(tenantObjects("a", mimir.URL, "shared"), tenantObjects("b", mimir.URL+"/", "shared")...)...)
+	require.NoError(t, reconcile("b"))
+	require.NoError(t, reconcile("a"))
+
+	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
+	require.NoError(t, reconcile("a"))
+	require.Equal(t, []string{"shared"}, mimir.tenantsWithAlertmanager())
+
+	survivors := r.findSurvivors(context.Background(), tenantAMC("a", ""))
+	require.Len(t, survivors, 1)
+	require.NoError(t, reconcile(survivors[0].Namespace))
+	assert.Contains(t, mimir.alertmanager["shared"], "receiver: b")
+
+	require.NoError(t, r.Delete(context.Background(), tenantAMC("b", "")))
+	require.NoError(t, reconcile("b"))
+	assert.Empty(t, mimir.tenantsWithAlertmanager())
+}
+
+func TestAlertManagerConfigThatNeverPushedDeletesNothing(t *testing.T) {
+	mimir := newFakeMimir(t)
+	mimir.alertmanager["tenant-a"] = "managed elsewhere"
+	objects := tenantObjects("a", mimir.URL, "tenant-a")
+	r, reconcile := newAMCReconciler(t, objects[0], objects[2])
+	require.NoError(t, reconcile("a"))
+
+	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
+	require.NoError(t, reconcile("a"))
+	assert.Equal(t, []string{"tenant-a"}, mimir.tenantsWithAlertmanager())
+}
+
+func TestAlertManagerConfigRejectsCrossNamespaceSecret(t *testing.T) {
+	mimir := newFakeMimir(t)
+	victim := tenantObjects("victim", mimir.URL, "victim")
+	attacker := tenantObjects("a", mimir.URL, "tenant-a")
+	r, reconcile := newAMCReconciler(t, tenantAMC("a", "victim"), attacker[2], victim[1])
+	require.NoError(t, reconcile("a"))
+
+	assert.Empty(t, mimir.tenantsWithAlertmanager())
+	got := &oskov1alpha1.AlertManagerConfig{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "alerting"}, got))
+	assert.Equal(t, "False", got.Status.Ready)
 }

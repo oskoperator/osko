@@ -5,7 +5,9 @@ import (
 )
 
 type SecretRef struct {
-	Name      string `json:"name"`
+	Name string `json:"name"`
+	// Namespace must be empty or the AlertManagerConfig's own namespace.
+	// References into other namespaces are rejected.
 	Namespace string `json:"namespace,omitempty"`
 }
 

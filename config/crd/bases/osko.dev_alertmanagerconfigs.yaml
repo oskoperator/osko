@@ -54,6 +54,9 @@ spec:
                   name:
                     type: string
                   namespace:
+                    description: |-
+                      Namespace must be empty or the AlertManagerConfig's own namespace.
+                      References into other namespaces are rejected.
                     type: string
                 required:
                 - name

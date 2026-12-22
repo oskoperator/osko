@@ -53,8 +53,7 @@ Controllers are organized by API group:
 - **SLI Controller**: Manages Service Level Indicators
 - **Datasource Controller**: Manages data source connections (Mimir, Cortex)
 - **MimirRule Controller**: Manages Mimir-specific rule configurations
-- **TenantAlertmanager Controller**: Generates a tenant's Alertmanager configuration from alert policies, for the Datasource with `spec.alerting.managed`
-- **AlertManagerConfig Controller**: Pushes a hand-written Alertmanager configuration from a Secret
+- **AlertManagerConfig Controller**: The single writer of a tenant's Alertmanager configuration, generated from a Prometheus Operator AlertmanagerConfig and the alert policies of the tenant's SLOs, or taken from a Secret
 
 ### Ownership Model
 OSKO implements a comprehensive ownership model:
@@ -67,7 +66,7 @@ OSKO implements a comprehensive ownership model:
 SLO -> SLI (inline or referenced) -> Datasource
 SLO -> PrometheusRule (owned)
 SLO -> MimirRule (owned)
-Datasource (alerting.managed) -> tenant Alertmanager configuration, from the alert policies of its SLOs
+AlertManagerConfig -> Datasource -> tenant Alertmanager configuration (one writer per tenant)
 ```
 
 ## Key Directories
@@ -103,4 +102,4 @@ The `osko.dev/magicAlerting: "true"` annotation creates burn-rate alerts for an 
 ### External Systems Integration
 - **Mimir/Cortex**: Via MimirRule controller and connection details
 - **Prometheus**: Via PrometheusRule resources compatible with prometheus-operator
-- **AlertManager**: Via the managing Datasource or a hand-written AlertManagerConfig, one writer per tenant
+- **AlertManager**: Via AlertManagerConfig, one writer per tenant

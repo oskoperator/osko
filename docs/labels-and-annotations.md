@@ -62,8 +62,18 @@ burn-rate alerting rules are generated regardless. Only the Alertmanager routing
 configuration is skipped.
 
 The annotation alone does not configure any routing. OSKO routes these alerts by the
-SLO's alert policies once a Datasource manages the tenant's Alertmanager configuration.
+SLO's alert policies once an `AlertManagerConfig` manages the tenant's configuration.
 See [Alertmanager configs](alertmanager-configs.md).
+
+### `osko.dev/receiverRef`
+
+Set on an `AlertNotificationTarget`, also an inline one. Names the receiver that
+implements it, as `<AlertmanagerConfig>/<receiver>`, both in the same namespace. See
+[Alertmanager configs](alertmanager-configs.md#sending-an-slos-alerts-somewhere-else).
+
+```yaml
+osko.dev/receiverRef: team/pager
+```
 
 ### `osko.dev/alertingTool`
 

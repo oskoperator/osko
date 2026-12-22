@@ -8,22 +8,6 @@ import (
 type AlertNotificationTargetSpec struct {
 	Description Description `json:"description,omitempty"`
 	Target      string      `json:"target,omitempty"`
-
-	// PagerDuty sends the alerts to a PagerDuty service.
-	PagerDuty *PagerDutyTarget `json:"pagerduty,omitempty"`
-}
-
-// PagerDutyTarget is a PagerDuty service with an Events API v2 integration.
-type PagerDutyTarget struct {
-	RoutingKeySecretRef SecretKeyRef `json:"routingKeySecretRef"`
-}
-
-// SecretKeyRef selects a key of a Secret in the namespace of the object using it.
-type SecretKeyRef struct {
-	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
-	// +kubebuilder:validation:MinLength=1
-	Key string `json:"key"`
 }
 
 // AlertNotificationTargetStatus defines the observed state of AlertNotificationTarget

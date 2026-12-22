@@ -161,19 +161,12 @@ func main() {
 		os.Exit(1)
 	}
 	if err = (&oskocontroller.AlertManagerConfigReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("alertmanagerconfig-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "AlertManagerConfig")
-		os.Exit(1)
-	}
-	if err = (&oskocontroller.TenantAlertmanagerReconciler{
 		Client:       mgr.GetClient(),
-		Recorder:     mgr.GetEventRecorderFor("tenantalertmanager-controller"),
+		Scheme:       mgr.GetScheme(),
+		Recorder:     mgr.GetEventRecorderFor("alertmanagerconfig-controller"),
 		ResyncPeriod: config.Cfg.MimirRuleRequeuePeriod,
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "TenantAlertmanager")
+		setupLog.Error(err, "unable to create controller", "controller", "AlertManagerConfig")
 		os.Exit(1)
 	}
 	//+kubebuilder:scaffold:builder

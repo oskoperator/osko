@@ -99,11 +99,9 @@ the removal is retried every minute.
 ### The Alertmanager configuration
 
 A tenant's Alertmanager configuration belongs to the tenant, not to an SLO. Its one
-writer is the `Datasource` with `spec.alerting.managed: true`, or else a hand-written
-`AlertManagerConfig`. `Datasource.status.alertmanager` records where a managing
-Datasource last wrote it. When that Datasource moves to another tenant, the
-configuration moves along; when it is deleted, so is the configuration, unless another
-writer takes over. Deleting an SLO only removes its routes. See
+writer is an `AlertManagerConfig`, whose `status.pushedTo` records where it last wrote.
+When its Datasource moves to another tenant, the configuration moves along; when the
+object is deleted, so is the configuration, unless another writer takes over. Deleting an SLO only removes its routes. See
 [Alertmanager configs](alertmanager-configs.md).
 
 If Mimir is gone for good, release the SLO by removing the finalizer. Any rules

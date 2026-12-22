@@ -48,30 +48,6 @@ spec:
           spec:
             description: DatasourceSpec defines the desired state of Datasource
             properties:
-              alerting:
-                description: |-
-                  Alerting makes this Datasource the owner of its tenant's Alertmanager
-                  configuration. Without an owner OSKO never writes that configuration.
-                properties:
-                  defaultTargetRefs:
-                    description: |-
-                      DefaultTargetRefs names the AlertNotificationTargets, in this namespace,
-                      that receive every alert no alert policy routes, including alerts that do
-                      not come from an SLO.
-                    items:
-                      type: string
-                    minItems: 1
-                    type: array
-                  managed:
-                    description: |-
-                      Managed lets OSKO generate the tenant's whole Alertmanager configuration
-                      from the alert policies of its SLOs, replacing whatever the tenant has now.
-                      Only one Datasource per tenant can manage it.
-                    type: boolean
-                required:
-                - defaultTargetRefs
-                - managed
-                type: object
               connectionDetails:
                 properties:
                   address:
@@ -105,18 +81,6 @@ spec:
           status:
             description: DatasourceStatus defines the observed state of Datasource
             properties:
-              alertmanager:
-                description: |-
-                  Alertmanager is where this Datasource last wrote an Alertmanager
-                  configuration, which is what cleanup removes.
-                properties:
-                  address:
-                    type: string
-                  targetTenant:
-                    type: string
-                required:
-                - address
-                type: object
               conditions:
                 description: Conditions holds the latest observations of the Datasource
                   state.

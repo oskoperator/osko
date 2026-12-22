@@ -9,6 +9,7 @@ import (
 	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
 	"github.com/oskoperator/osko/internal/backend"
 	"github.com/oskoperator/osko/internal/errors"
+	"github.com/oskoperator/osko/internal/helpers"
 	"github.com/oskoperator/osko/internal/utils"
 	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
@@ -141,7 +142,9 @@ func (r *DatasourceReconciler) connectDatasource(ctx context.Context, ds *opensl
 	}
 
 	newAPI := v1.NewAPI(newDsClient)
-	result, _, err := newAPI.Query(ctx, "up", time.Now())
+	queryCtx, cancel := context.WithTimeout(ctx, helpers.BackendRequestTimeout)
+	defer cancel()
+	result, _, err := newAPI.Query(queryCtx, "up", time.Now())
 	if err != nil {
 		r.Recorder.Event(ds, "Warning", "DatasourceConnectionFailed", fmt.Sprintf("API query failed to address: %s with error: %s", datasourceAddress, err.Error()))
 		return err

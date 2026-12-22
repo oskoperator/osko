@@ -33,6 +33,13 @@ rbac:
 
 podAnnotations: {}
 
+# Environment variables for the operator, for example:
+#   - name: MIMIR_RULE_REQUEUE_PERIOD  # how often unchanged rule groups are rewritten (default 10m)
+#     value: 5m
+#   - name: MAX_CONCURRENT_RECONCILES  # parallel reconciles per controller (default 4)
+#     value: "8"
+env: []
+
 securityContext:
   allowPrivilegeEscalation: false
   runAsNonRoot: true

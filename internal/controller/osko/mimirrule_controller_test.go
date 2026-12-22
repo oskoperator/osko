@@ -38,13 +38,14 @@ type fakeMimir struct {
 	*httptest.Server
 	mu           sync.Mutex
 	groups       map[string]bool
+	intervals    map[string]string
 	alertmanager map[string]string
 	reject       func(method, target string) bool
 }
 
 func newFakeMimir(t *testing.T) *fakeMimir {
 	t.Helper()
-	m := &fakeMimir{groups: map[string]bool{}, alertmanager: map[string]string{}}
+	m := &fakeMimir{groups: map[string]bool{}, intervals: map[string]string{}, alertmanager: map[string]string{}}
 	m.Server = httptest.NewServer(http.HandlerFunc(m.serve))
 	t.Cleanup(m.Close)
 	return m
@@ -58,12 +59,13 @@ func (m *fakeMimir) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	target := strings.TrimPrefix(r.URL.Path, rulesPath+"/")
 	if r.Method == http.MethodPost && r.URL.Path == rulesPath {
-		var group struct{ Name string }
+		var group struct{ Name, Interval string }
 		if err := yaml.Unmarshal(body, &group); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		target = group.Name
+		m.intervals[target] = group.Interval
 	}
 	if m.reject != nil && m.reject(r.Method, target) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -267,4 +269,15 @@ func TestMimirRuleMigratesUnqualifiedGroups(t *testing.T) {
 		assert.Empty(t, mimir.held())
 		h.assertGone("a")
 	})
+}
+
+func TestMimirRulePushesTheGroupInterval(t *testing.T) {
+	mimir := newFakeMimir(t)
+	rule := promRule("a", "x", "x_recording", "x_recording_long")
+	interval := monitoringv1.Duration("4m")
+	rule.Spec.Groups[1].Interval = &interval
+	h := newMimirRuleHarness(t, rule, mimirRule("a", "x", mimir.URL))
+	require.NoError(t, h.reconcile("a"))
+
+	assert.Equal(t, map[string]string{"a_x_recording": "", "a_x_recording_long": "4m"}, mimir.intervals)
 }

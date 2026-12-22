@@ -77,6 +77,9 @@ func NewMimirRuleGroups(rule *monitoringv1.PrometheusRule, connectionDetails *os
 			Name:          MimirRuleGroupName(rule.Namespace, group.Name),
 			SourceTenants: connectionDetails.SourceTenants,
 		}
+		if group.Interval != nil {
+			rg.Interval = *group.Interval
+		}
 		mimirRuleNode := oskov1alpha1.Rule{}
 
 		for _, r := range group.Rules {

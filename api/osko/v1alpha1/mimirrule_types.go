@@ -35,13 +35,13 @@ type MimirRuleStatus struct {
 }
 
 type RuleGroup struct {
-	Name                          string          `json:"name"`
-	SourceTenants                 []string        `json:"source_tenants,omitempty"`
-	Rules                         []Rule          `json:"rules"`
-	Interval                      model.Duration  `json:"interval,omitempty"`
-	EvaluationDelay               *model.Duration `json:"evaluation_delay,omitempty"`
-	Limit                         int             `json:"limit,omitempty"`
-	AlignEvaluationTimeOnInterval bool            `json:"align_evaluation_time_on_interval,omitempty"`
+	Name                          string                `json:"name"`
+	SourceTenants                 []string              `json:"source_tenants,omitempty"`
+	Rules                         []Rule                `json:"rules"`
+	Interval                      monitoringv1.Duration `json:"interval,omitempty"`
+	EvaluationDelay               *model.Duration       `json:"evaluation_delay,omitempty"`
+	Limit                         int                   `json:"limit,omitempty"`
+	AlignEvaluationTimeOnInterval bool                  `json:"align_evaluation_time_on_interval,omitempty"`
 }
 
 type Rule struct {

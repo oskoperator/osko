@@ -36,6 +36,15 @@ Accepts a string in the [time.Duration](https://pkg.go.dev/time#Duration) format
 osko.dev/baseWindow: "30m"
 ```
 
+### `osko.dev/longWindowStrategy`
+
+How windows longer than the base window are computed.
+
+| Value | Behaviour |
+| --- | --- |
+| `derived` (default) | From the recorded `osko_sli_good_rate` and `osko_sli_total_rate`. The raw series are only read at the base window. |
+| `raw` | Straight from the raw series for every window. Slightly more exact and works from existing history, but far more expensive: a 28d window scans 28 days of raw samples. |
+
 ### `osko.dev/magicAlerting`
 
 Configures whether OSKO creates multiwindow, multi-burn-rate alerts for the SLO, automagically.

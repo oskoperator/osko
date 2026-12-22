@@ -56,8 +56,8 @@ kubectl apply -f examples/thanos/
 create an `AlertManagerConfig` — Thanos has no Alertmanager configuration API — and OSKO emits a
 `MagicAlertingUnsupported` warning event per SLO per reconcile. Those warnings are expected.
 
-The annotation is still worth setting: it splits the generated rules into `<slo>_recording` and
-`<slo>_alert` groups, and the alert group contains real alerting rules. Route them with the
+The annotation is still worth setting: it adds an `<slo>_alert` group next to the recording
+groups, and that group contains real alerting rules. Route them with the
 ruler's `--alertmanagers.url`.
 
 The SLO stays `Ready`. Only the Alertmanager routing is skipped.

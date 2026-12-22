@@ -293,9 +293,19 @@ func createMimirRuleGroupAPI(ctx context.Context, mimirClient *mimirclient.Mimir
 		mimirRuleNodes = append(mimirRuleNodes, mimirRuleNode)
 	}
 
+	var interval model.Duration
+	if rule.Interval != "" {
+		parsed, err := model.ParseDuration(string(rule.Interval))
+		if err != nil {
+			return err
+		}
+		interval = parsed
+	}
+
 	mimirRule := rwrulefmt.RuleGroup{
 		RuleGroup: rulefmt.RuleGroup{
 			Name:          rule.Name,
+			Interval:      interval,
 			Rules:         mimirRuleNodes,
 			SourceTenants: rule.SourceTenants,
 		},

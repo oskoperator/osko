@@ -15,7 +15,6 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -25,11 +24,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const (
-	indicatorRef       = ".spec.indicatorRef"
+	indicatorRef  = ".spec.indicatorRef"
+	datasourceRef = ".metadata.annotations.datasourceRef"
+
+	datasourceRefAnnotation = "osko.dev/datasourceRef"
+
 	errGetSLO          = "could not get SLO Object"
 	errDatasourceRef   = "Unable to get Datasource. Check if the referenced datasource exists."
 	mimirRuleFinalizer = "finalizer.mimir.osko.dev"
@@ -285,6 +289,13 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		}
 
 		log.V(1).Info("MimirRule found", "Name", mimirRule.Name, "Namespace", mimirRule.Namespace)
+		if !reflect.DeepEqual(mimirRule.Spec.ConnectionDetails, ds.Spec.ConnectionDetails) {
+			mimirRule.Spec.ConnectionDetails = ds.Spec.ConnectionDetails
+			if err := r.Update(ctx, mimirRule); err != nil {
+				log.Error(err, "Failed to point the MimirRule at the changed Datasource")
+				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+			}
+		}
 	} else if err := r.deleteUnjustifiedResource(ctx, slo, &oskov1alpha1.MimirRule{}, types.NamespacedName{
 		Name:      slo.Name,
 		Namespace: slo.Namespace,
@@ -351,6 +362,14 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 			} else {
 				log.V(1).Info("AlertManagerConfig found", "Name", alertManagerConfig.Name, "Namespace", alertManagerConfig.Namespace)
+				if ref := slo.Annotations[datasourceRefAnnotation]; isOwnedBySLO(alertManagerConfig, slo) &&
+					alertManagerConfig.Annotations[datasourceRefAnnotation] != ref {
+					metav1.SetMetaDataAnnotation(&alertManagerConfig.ObjectMeta, datasourceRefAnnotation, ref)
+					if err := r.Update(ctx, alertManagerConfig); err != nil {
+						log.Error(err, "Failed to point the AlertManagerConfig at the changed Datasource")
+						return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+					}
+				}
 			}
 		}
 	}
@@ -429,39 +448,51 @@ func isOwnedBySLO(obj client.Object, slo *openslov1.SLO) bool {
 }
 
 func (r *SLOReconciler) createIndices(mgr ctrl.Manager) error {
-	return mgr.GetFieldIndexer().IndexField(
-		context.TODO(),
-		&openslov1.SLO{},
-		indicatorRef,
-		func(object client.Object) []string {
-			slo := object.(*openslov1.SLO)
-			if slo.Spec.IndicatorRef == nil {
-				return nil
-			}
-			return []string{*slo.Spec.IndicatorRef}
-		})
+	for field, value := range sloIndices {
+		if err := mgr.GetFieldIndexer().IndexField(context.TODO(), &openslov1.SLO{}, field, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (r *SLOReconciler) findObjectsForSli() func(ctx context.Context, a client.Object) []reconcile.Request {
-	return func(ctx context.Context, a client.Object) []reconcile.Request {
-		attachedSLOs := &openslov1.SLOList{}
-		listOpts := &client.ListOptions{
-			FieldSelector: fields.OneTermEqualSelector(indicatorRef, a.GetName()),
-			Namespace:     a.GetNamespace(),
+// sloIndices are the references from an SLO to objects it does not own.
+var sloIndices = map[string]client.IndexerFunc{
+	indicatorRef: func(obj client.Object) []string {
+		slo := obj.(*openslov1.SLO)
+		if slo.Spec.IndicatorRef == nil {
+			return nil
 		}
-		err := r.Client.List(ctx, attachedSLOs, listOpts)
-		if err != nil {
-			return []reconcile.Request{}
+		return []string{*slo.Spec.IndicatorRef}
+	},
+	datasourceRef: func(obj client.Object) []string {
+		name := obj.GetAnnotations()[datasourceRefAnnotation]
+		if name == "" {
+			return nil
+		}
+		return []string{name}
+	},
+}
+
+// SLOsForSLI maps an SLI to the SLOs that reference it.
+func SLOsForSLI(c client.Client) handler.MapFunc {
+	return slosReferencing(c, indicatorRef)
+}
+
+// slosReferencing maps an object to the SLOs in its namespace whose indexed
+// field holds its name.
+func slosReferencing(c client.Client, field string) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		slos := &openslov1.SLOList{}
+		if err := c.List(ctx, slos, client.InNamespace(obj.GetNamespace()), client.MatchingFields{field: obj.GetName()}); err != nil {
+			ctrllog.FromContext(ctx).Error(err, "Failed to list the SLOs referencing an object",
+				"field", field, "name", obj.GetName(), "namespace", obj.GetNamespace())
+			return nil
 		}
 
-		requests := make([]reconcile.Request, len(attachedSLOs.Items))
-		for i, item := range attachedSLOs.Items {
-			requests[i] = reconcile.Request{
-				NamespacedName: types.NamespacedName{
-					Name:      item.Name,
-					Namespace: item.Namespace,
-				},
-			}
+		requests := make([]reconcile.Request, 0, len(slos.Items))
+		for i := range slos.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&slos.Items[i])})
 		}
 		return requests
 	}
@@ -480,7 +511,12 @@ func (r *SLOReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&oskov1alpha1.AlertManagerConfig{}, builder.MatchEveryOwner). // Own AlertManagerConfigs
 		Watches(
 			&openslov1.SLI{},
-			handler.EnqueueRequestsFromMapFunc(r.findObjectsForSli()),
+			handler.EnqueueRequestsFromMapFunc(SLOsForSLI(r.Client)),
+		).
+		Watches(
+			&openslov1.Datasource{},
+			handler.EnqueueRequestsFromMapFunc(slosReferencing(r.Client, datasourceRef)),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		Complete(r)
 }

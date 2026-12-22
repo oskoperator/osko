@@ -331,3 +331,60 @@ func TestMimirRuleIsPushedAgainAfterRecreation(t *testing.T) {
 	require.NoError(t, h.reconcile("a"))
 	assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
 }
+
+func (h *mimirRuleHarness) pointAt(address, tenant string) {
+	h.t.Helper()
+	rule := &oskov1alpha1.MimirRule{}
+	require.NoError(h.t, h.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "x"}, rule))
+	rule.Spec.ConnectionDetails = oskov1alpha1.ConnectionDetails{Address: address, TargetTenant: tenant}
+	require.NoError(h.t, h.Update(context.Background(), rule))
+}
+
+func TestMimirRuleFollowsItsConnection(t *testing.T) {
+	setup := func(t *testing.T) (*fakeMimir, *mimirRuleHarness) {
+		mimir := newFakeMimir(t)
+		h := newMimirRuleHarness(t, promRule("a", "x", "x_recording"), mimirRule("a", "x", mimir.URL))
+		require.NoError(t, h.reconcile("a"))
+		require.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
+		return mimir, h
+	}
+
+	t.Run("to another tenant", func(t *testing.T) {
+		mimir, h := setup(t)
+		h.pointAt(mimir.URL, "t2")
+		require.NoError(t, h.reconcile("a"))
+		assert.Equal(t, []string{"t2/a_x_recording"}, mimir.held())
+	})
+
+	t.Run("to another address of the same Mimir", func(t *testing.T) {
+		mimir, h := setup(t)
+		h.pointAt(strings.Replace(mimir.URL, "127.0.0.1", "localhost", 1), "t1")
+		require.NoError(t, h.reconcile("a"))
+		assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
+	})
+
+	t.Run("to an address that does not work", func(t *testing.T) {
+		mimir, h := setup(t)
+		h.pointAt("http://127.0.0.1:1", "t1")
+		require.Error(t, h.reconcile("a"))
+		assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held(), "the working rules must stay")
+
+		h.pointAt(mimir.URL, "t1")
+		require.NoError(t, h.reconcile("a"))
+		assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
+	})
+
+	t.Run("away from an address that no longer works", func(t *testing.T) {
+		old, h := setup(t)
+		old.Close()
+		mimir := newFakeMimir(t)
+		h.pointAt(mimir.URL, "t1")
+		require.NoError(t, h.reconcile("a"))
+		assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
+
+		rule := &oskov1alpha1.MimirRule{}
+		require.NoError(t, h.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "x"}, rule))
+		assert.Equal(t, "True", rule.Status.Ready)
+		assert.Len(t, rule.Status.PushedGroups, 2, "the unreachable group stays recorded for cleanup")
+	})
+}

@@ -3,16 +3,19 @@ package osko
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/oskoperator/osko/internal/errors"
 	"github.com/oskoperator/osko/internal/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	mimirclient "github.com/grafana/mimir/pkg/mimirtool/client"
 	"github.com/oskoperator/osko/internal/helpers"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,14 +33,18 @@ import (
 // AlertManagerConfigReconciler reconciles a AlertManagerConfig object
 type AlertManagerConfigReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	Recorder    record.EventRecorder
-	MimirClient *mimirclient.MimirClient
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
 }
 
 const (
-	errGetAMC                   = "Failed to get AlertmanagerConfig"
-	alertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/finalizer"
+	errGetAMC = "Failed to get AlertmanagerConfig"
+
+	// alertmanagerConfigFinalizer marks an object that has pushed to its tenant.
+	alertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/pushed"
+	// legacyAlertmanagerConfigFinalizer was set by releases up to 0.0.22 on every
+	// object, pushed or not, so it says nothing about the tenant.
+	legacyAlertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/finalizer"
 )
 
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -71,51 +78,15 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	if !controllerutil.ContainsFinalizer(amc, alertmanagerConfigFinalizer) {
-		controllerutil.AddFinalizer(amc, alertmanagerConfigFinalizer)
+	if controllerutil.RemoveFinalizer(amc, legacyAlertmanagerConfigFinalizer) {
 		if err := r.Update(ctx, amc); err != nil {
-			log.Error(err, "Failed to update AlertmanagerConfig finalizer")
+			log.Error(err, "Failed to remove the legacy finalizer")
 			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 		}
 	}
 
-	isAlertmanagerConfigMarkedForDeletion := amc.GetDeletionTimestamp() != nil
-	if isAlertmanagerConfigMarkedForDeletion {
-		if controllerutil.ContainsFinalizer(amc, alertmanagerConfigFinalizer) {
-			if r.MimirClient == nil {
-				dsRef := amc.ObjectMeta.Annotations["osko.dev/datasourceRef"]
-				if dsRef != "" {
-					if err := r.Get(ctx, client.ObjectKey{Name: dsRef, Namespace: amc.Namespace}, ds); err == nil {
-						mClient := helpers.MimirClientConfig{
-							Address:  ds.Spec.ConnectionDetails.Address,
-							TenantId: ds.Spec.ConnectionDetails.TargetTenant,
-						}
-						if mc, err := mClient.NewMimirClient(); err == nil {
-							r.MimirClient = mc
-						} else {
-							log.V(1).Info("Failed to initialize MimirClient for cleanup", "error", err)
-						}
-					} else {
-						log.V(1).Info("Datasource not found for cleanup, skipping Mimir API deletion", "datasourceRef", dsRef)
-					}
-				}
-			}
-
-			if r.MimirClient != nil {
-				if err := r.deleteAlertmanagerConfigAPI(); err != nil {
-					log.Error(err, "Failed to delete AlertmanagerConfig from Mimir API, proceeding with resource cleanup")
-				}
-			} else {
-				log.V(1).Info("MimirClient not available, skipping Mimir API cleanup")
-			}
-
-			controllerutil.RemoveFinalizer(amc, alertmanagerConfigFinalizer)
-			if err := r.Update(ctx, amc); err != nil {
-				log.Error(err, "Failed to update AlertmanagerConfig finalizer")
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		}
-		return ctrl.Result{}, nil
+	if !amc.GetDeletionTimestamp().IsZero() {
+		return r.reconcileDelete(ctx, amc)
 	}
 
 	log.V(1).Info("Getting datasourceRef", "datasourceRef", amc.ObjectMeta.Annotations["osko.dev/datasourceRef"])
@@ -135,11 +106,20 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	if amc.Spec.SecretRef.Namespace == "" {
-		amc.Spec.SecretRef.Namespace = req.Namespace
+	// OSKO can read Secrets cluster-wide and sends this one to an address the
+	// user controls, so following a reference into another namespace would hand
+	// out Secrets the author of the AlertManagerConfig cannot read.
+	if ns := amc.Spec.SecretRef.Namespace; ns != "" && ns != amc.Namespace {
+		message := fmt.Sprintf("secretRef.namespace %q must be the AlertManagerConfig's own namespace", ns)
+		r.Recorder.Event(amc, "Warning", "CrossNamespaceSecretRef", message)
+		if err := utils.UpdateStatus(ctx, amc, r.Client, "Ready", metav1.ConditionFalse, message); err != nil {
+			log.Error(err, "Failed to update amc status")
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+		return ctrl.Result{}, nil
 	}
 
-	err = r.Get(ctx, client.ObjectKey{Namespace: amc.Spec.SecretRef.Namespace, Name: amc.Spec.SecretRef.Name}, secret)
+	err = r.Get(ctx, client.ObjectKey{Namespace: amc.Namespace, Name: amc.Spec.SecretRef.Name}, secret)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			if err = utils.UpdateStatus(ctx, amc, r.Client, "Ready", metav1.ConditionFalse, "Secret from secretRef not found"); err != nil {
@@ -168,13 +148,22 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		TenantId: ds.Spec.ConnectionDetails.TargetTenant,
 	}
 
-	r.MimirClient, err = mClient.NewMimirClient()
+	mimirClient, err := mClient.NewMimirClient()
 	if err != nil {
 		log.Error(err, "Failed to create MimirClient")
 		return ctrl.Result{}, err
 	}
 
-	err = r.MimirClient.CreateAlertmanagerConfig(ctx, string(yamlData), nil)
+	// The finalizer means "this object has written to the tenant": one that never
+	// pushed must not delete a configuration it does not own.
+	if controllerutil.AddFinalizer(amc, alertmanagerConfigFinalizer) {
+		if err := r.Update(ctx, amc); err != nil {
+			log.Error(err, "Failed to update AlertmanagerConfig finalizer")
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+
+	err = mimirClient.CreateAlertmanagerConfig(ctx, string(yamlData), nil)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -222,11 +211,120 @@ func (r *AlertManagerConfigReconciler) findObjectsForSecret() func(ctx context.C
 	}
 }
 
-func (r *AlertManagerConfigReconciler) deleteAlertmanagerConfigAPI() error {
-	if err := r.MimirClient.DeleteAlermanagerConfig(context.Background()); err != nil {
+// reconcileDelete removes the tenant's Alertmanager configuration, unless another
+// AlertManagerConfig still relies on it: Mimir holds one configuration per
+// tenant, so deleting it for one SLO would silence every other SLO there.
+func (r *AlertManagerConfigReconciler) reconcileDelete(ctx context.Context, amc *oskov1alpha1.AlertManagerConfig) (ctrl.Result, error) {
+	log := ctrllog.FromContext(ctx)
+
+	if !controllerutil.ContainsFinalizer(amc, alertmanagerConfigFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	target, err := r.connectionDetails(ctx, amc)
+	switch {
+	case apierrors.IsNotFound(err):
+		log.Info("Datasource not found, leaving the tenant's Alertmanager configuration in place")
+		r.Recorder.Event(amc, "Warning", "AlertmanagerConfigNotDeleted",
+			"Datasource not found, the Alertmanager configuration was left in Mimir")
+	case err != nil:
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	default:
+		sharing, err := r.sharingTenant(ctx, amc, target)
+		if err != nil {
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+		if len(sharing) > 0 {
+			log.Info("Tenant is shared, keeping its Alertmanager configuration", "sharedWith", len(sharing))
+			break
+		}
+		if err := deleteAlertmanagerConfigAPI(ctx, target); err != nil {
+			log.Error(err, "Failed to delete AlertmanagerConfig from Mimir API")
+			r.Recorder.Event(amc, "Warning", "AlertmanagerConfigDeleteFailed", err.Error())
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+
+	controllerutil.RemoveFinalizer(amc, alertmanagerConfigFinalizer)
+	if err := r.Update(ctx, amc); err != nil {
+		log.Error(err, "Failed to update AlertmanagerConfig finalizer")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *AlertManagerConfigReconciler) connectionDetails(ctx context.Context, amc *oskov1alpha1.AlertManagerConfig) (*oskov1alpha1.ConnectionDetails, error) {
+	ds := &openslov1.Datasource{}
+	key := client.ObjectKey{Name: amc.Annotations["osko.dev/datasourceRef"], Namespace: amc.Namespace}
+	if err := r.Get(ctx, key, ds); err != nil {
+		return nil, err
+	}
+	return &ds.Spec.ConnectionDetails, nil
+}
+
+// sharingTenant returns the other live AlertManagerConfigs that have pushed to
+// the same tenant as target.
+func (r *AlertManagerConfigReconciler) sharingTenant(
+	ctx context.Context,
+	amc *oskov1alpha1.AlertManagerConfig,
+	target *oskov1alpha1.ConnectionDetails,
+) ([]reconcile.Request, error) {
+	amcList := &oskov1alpha1.AlertManagerConfigList{}
+	if err := r.List(ctx, amcList); err != nil {
+		return nil, err
+	}
+
+	var sharing []reconcile.Request
+	for i := range amcList.Items {
+		other := &amcList.Items[i]
+		if client.ObjectKeyFromObject(other) == client.ObjectKeyFromObject(amc) ||
+			!other.GetDeletionTimestamp().IsZero() ||
+			!controllerutil.ContainsFinalizer(other, alertmanagerConfigFinalizer) {
+			continue
+		}
+		details, err := r.connectionDetails(ctx, other)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if details.TargetTenant == target.TargetTenant &&
+			strings.TrimRight(details.Address, "/") == strings.TrimRight(target.Address, "/") {
+			sharing = append(sharing, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
+		}
+	}
+	return sharing, nil
+}
+
+// findSurvivors makes the remaining AlertManagerConfigs of a tenant push again
+// once one is gone, because the deleted one may have been the last writer.
+func (r *AlertManagerConfigReconciler) findSurvivors(ctx context.Context, obj client.Object) []reconcile.Request {
+	amc, ok := obj.(*oskov1alpha1.AlertManagerConfig)
+	if !ok {
+		return nil
+	}
+	log := ctrllog.FromContext(ctx)
+	target, err := r.connectionDetails(ctx, amc)
+	if err != nil {
+		log.V(1).Info("Cannot resolve the tenant of a deleted AlertManagerConfig", "error", err.Error())
+		return nil
+	}
+	survivors, err := r.sharingTenant(ctx, amc, target)
+	if err != nil {
+		log.Error(err, errGetAMC)
+		return nil
+	}
+	return survivors
+}
+
+func deleteAlertmanagerConfigAPI(ctx context.Context, target *oskov1alpha1.ConnectionDetails) error {
+	mClient := helpers.MimirClientConfig{Address: target.Address, TenantId: target.TargetTenant}
+	mimirClient, err := mClient.NewMimirClient()
+	if err != nil {
 		return err
 	}
-	return nil
+	return ignoreMimirNotFound(mimirClient.DeleteAlermanagerConfig(ctx))
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -236,6 +334,15 @@ func (r *AlertManagerConfigReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForSecret()),
+		).
+		Watches(
+			&oskov1alpha1.AlertManagerConfig{},
+			handler.EnqueueRequestsFromMapFunc(r.findSurvivors),
+			builder.WithPredicates(predicate.Funcs{
+				CreateFunc:  func(event.CreateEvent) bool { return false },
+				UpdateFunc:  func(event.UpdateEvent) bool { return false },
+				GenericFunc: func(event.GenericEvent) bool { return false },
+			}),
 		).
 		Complete(r)
 }

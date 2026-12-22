@@ -16,21 +16,32 @@ type MimirRuleSpec struct {
 	Groups []RuleGroup `json:"groups"`
 }
 
+// PushedRuleGroup locates a rule group OSKO wrote to a Mimir tenant.
+type PushedRuleGroup struct {
+	Name         string `json:"name"`
+	Address      string `json:"address"`
+	TargetTenant string `json:"targetTenant,omitempty"`
+}
+
 // MimirRuleStatus defines the observed state of MimirRule
 type MimirRuleStatus struct {
+	// PushedGroups lists every rule group that may exist in Mimir because of this
+	// object. It is written before a push, and is what cleanup deletes.
+	PushedGroups []PushedRuleGroup `json:"pushedGroups,omitempty"`
+
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	LastEvaluationTime metav1.Time        `json:"lastEvaluationTime,omitempty"`
 	Ready              string             `json:"ready,omitempty"`
 }
 
 type RuleGroup struct {
-	Name                          string          `json:"name"`
-	SourceTenants                 []string        `json:"source_tenants,omitempty"`
-	Rules                         []Rule          `json:"rules"`
-	Interval                      model.Duration  `json:"interval,omitempty"`
-	EvaluationDelay               *model.Duration `json:"evaluation_delay,omitempty"`
-	Limit                         int             `json:"limit,omitempty"`
-	AlignEvaluationTimeOnInterval bool            `json:"align_evaluation_time_on_interval,omitempty"`
+	Name                          string                `json:"name"`
+	SourceTenants                 []string              `json:"source_tenants,omitempty"`
+	Rules                         []Rule                `json:"rules"`
+	Interval                      monitoringv1.Duration `json:"interval,omitempty"`
+	EvaluationDelay               *model.Duration       `json:"evaluation_delay,omitempty"`
+	Limit                         int                   `json:"limit,omitempty"`
+	AlignEvaluationTimeOnInterval bool                  `json:"align_evaluation_time_on_interval,omitempty"`
 }
 
 type Rule struct {

@@ -19,7 +19,7 @@ The `slo-performance-dashboard.jsonnet` template creates a dashboard matching th
 
 ### Expected Metrics:
 The dashboard expects the following Prometheus metrics to be available from OSKO:
-- `osko_sli_measurement{slo_name, service, window}`: Current SLI measurement (0-1, displayed as percentage)
+- `osko_sli_measurement{slo_name, service, window}`: Current SLI measurement (0-1, displayed as percentage); absent when the window had no traffic
 - `osko_error_budget_value{slo_name, service, window}`: Error budget consumed (0-1)
 - `osko_slo_target{slo_name, service}`: SLO target threshold
 - `osko_error_budget_burn_rate{slo_name, service, window}`: Rate of error budget consumption

@@ -23,16 +23,19 @@ per-user rules per rule group limit (limit: 20 actual: 21) exceeded
 | `ruler_max_rules_per_rule_group` | 20 | Rules in one group, so the number of windows per SLO |
 | `ruler_max_rule_groups_per_tenant` | 70 | Total groups, so the number of SLOs per tenant |
 
-An SLO with magic alerting enabled produces two groups, sized by the number of distinct windows `W`:
+An SLO with magic alerting enabled produces three groups. With the default windows they hold:
 
 ```
-<slo>_recording   2 + W rules   (target, osko_sli_total, osko_sli_measurement)
-<slo>_alert       4 + W rules   (osko_error_budget_burn_rate, burn-rate alerts)
+<slo>_recording        9 rules   (target, good and total rates, SLI for windows up to 6h)
+<slo>_recording_long   6 rules   (SLI for 24h, 3d and the reporting window, evaluated every 4m)
+<slo>_alert           12 rules   (osko_error_budget_burn_rate, burn-rate alerts)
 ```
 
-`W` is the seven fixed alerting windows (`5m`, `30m`, `1h`, `2h`, `6h`, `24h`, `3d`) plus the SLO's base and reporting windows where those differ. The defaults give `W = 8`, so 11 and 12 rules. A group limit of 20 therefore allows `W ≤ 16`; a custom `osko.dev/baseWindow` or an unusual `timeWindow` adds at most two.
+In Mimir the names are prefixed with the SLO's Kubernetes namespace, as `<namespace>_<slo>_recording`.
 
-Without magic alerting the burn-rate rules stay in the recording group, giving one group of `3 + 2W` rules and a lower ceiling of `W ≤ 8`.
+Without magic alerting there is no alert group, and the burn-rate rules join `<slo>_recording`, making it 17 rules. A custom `osko.dev/baseWindow` adds one window, which is at most 19 rules in a group and still fits the default limit of 20.
+
+The number of groups is the limit you will reach first: the default of 70 holds 23 SLOs with magic alerting.
 
 Raise both limits in the Mimir `limits` block:
 
@@ -51,7 +54,7 @@ overrides:
     ruler_max_rule_groups_per_tenant: 200
 ```
 
-Divide `ruler_max_rule_groups_per_tenant` by two to get the number of SLOs a tenant can hold. Check what is actually in effect with `curl -H "X-Scope-OrgID: <tenant>" http://<mimir>/config | grep ruler_max`.
+Divide `ruler_max_rule_groups_per_tenant` by three (two without magic alerting) to get the number of SLOs a tenant can hold. Check what is actually in effect with `curl -H "X-Scope-OrgID: <tenant>" http://<mimir>/config | grep ruler_max`.
 
 ## Supported backends
 

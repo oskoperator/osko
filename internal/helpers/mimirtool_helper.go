@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 
 	"github.com/go-logr/logr"
@@ -61,13 +62,23 @@ func NewMimirRule(slo *openslov1.SLO, rule *monitoringv1.PrometheusRule, connect
 	return mimirRule, nil
 }
 
+// MimirRuleGroupName qualifies a rule group with its Kubernetes namespace, so
+// SLOs with the same name in different namespaces can share a Mimir tenant.
+// Kubernetes names cannot contain "_", which keeps the result unambiguous.
+func MimirRuleGroupName(namespace, group string) string {
+	return fmt.Sprintf("%s_%s", namespace, group)
+}
+
 func NewMimirRuleGroups(rule *monitoringv1.PrometheusRule, connectionDetails *oskov1alpha1.ConnectionDetails) ([]oskov1alpha1.RuleGroup, error) {
 	var ruleGroups []oskov1alpha1.RuleGroup
 	for _, group := range rule.Spec.Groups {
 		var mimirRules []oskov1alpha1.Rule
 		rg := oskov1alpha1.RuleGroup{
-			Name:          group.Name,
+			Name:          MimirRuleGroupName(rule.Namespace, group.Name),
 			SourceTenants: connectionDetails.SourceTenants,
+		}
+		if group.Interval != nil {
+			rg.Interval = *group.Interval
 		}
 		mimirRuleNode := oskov1alpha1.Rule{}
 

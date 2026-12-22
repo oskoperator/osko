@@ -25,8 +25,9 @@ kubectl create secret generic my-slo-alerting-config \
   --from-file=alertmanager.yaml=./alertmanager.yaml
 ```
 
-Both live in the SLO's namespace unless the `AlertManagerConfig`'s
-`spec.secretRef.namespace` says otherwise.
+Both live in the SLO's namespace. A `spec.secretRef.namespace` that names any
+other namespace is rejected with `Ready=False`: OSKO can read Secrets
+cluster-wide, so following it would expose Secrets the author cannot read.
 
 ## One configuration per tenant, not per SLO
 
@@ -285,29 +286,12 @@ Note that `kubectl get alertmanagerconfig` is ambiguous when prometheus-operator
 is installed — it resolves to `alertmanagerconfigs.monitoring.coreos.com`. Always
 spell out `alertmanagerconfigs.osko.dev`.
 
-**All alerting stopped, yet every `AlertManagerConfig` still says `Ready=True`.**
-Someone deleted an `AlertManagerConfig`. Its finalizer deletes the tenant's
-**entire** Alertmanager configuration, not just that SLO's contribution — see
-[#154](https://github.com/oskoperator/osko/issues/154). The survivors keep
-reporting `Ready=True` because that reflects their last successful push, not what
-Mimir currently holds.
-
-Confirm it:
-
-```bash
-curl -s -H "X-Scope-OrgID: <tenant>" http://<mimir>/api/v1/alerts
-# alertmanager_config: ""
-```
-
-Recover by making a surviving `AlertManagerConfig` push again:
-
-```bash
-kubectl annotate alertmanagerconfigs.osko.dev --all \
-  osko.dev/restore-nudge="$(date +%s)" --overwrite
-```
-
-This only works if the Secrets still hold the configuration, which is another
-reason to keep every Secret in a tenant identical.
+**Deleting an `AlertManagerConfig` in a shared tenant.** The tenant's
+configuration is only deleted together with the last `AlertManagerConfig` that
+pushed to it. Until then the remaining ones push again, so the tenant ends up
+with a surviving configuration. If the Datasource is already gone, OSKO cannot
+tell which tenant to clean and leaves the configuration in Mimir, with an
+`AlertmanagerConfigNotDeleted` event.
 
 **`Ready=True` but nothing arrives.** The config reached Mimir but the ruler
 cannot reach Alertmanager. Check the ruler's own metrics:

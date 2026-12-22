@@ -70,28 +70,47 @@ flowchart TD
 ```mermaid
 flowchart TD
     A[SLO Deleted] --> B[Finalizer Present?]
-    B -->|Yes| C[Cleanup External Resources]
-    C --> D[Remove Finalizer]
+    B -->|Yes| C[Delete MimirRule and AlertManagerConfig]
+    C --> W[Wait until their finalizers have cleaned up Mimir]
+    W --> D[Remove Finalizer]
     D --> E[Kubernetes GC Deletes Owned Resources]
 
     B -->|No| E
 
     E --> F[PrometheusRule Deleted]
-    E --> G[MimirRule Deleted]
     E --> H[Inline SLI Deleted]
-    E --> I[AlertManagerConfig Deleted]
 
     E --> J[Referenced Resources Preserved]
     J --> K[Shared Datasource Remains]
     J --> L[Referenced SLI Remains]
 
     style F fill:#ff6b6b
-    style G fill:#ff6b6b
     style H fill:#ff6b6b
-    style I fill:#ff6b6b
     style K fill:#4ecdc4
     style L fill:#4ecdc4
 ```
+
+An SLO stays in `Terminating` until its rules are gone from Mimir, so if Mimir is
+unreachable the SLO waits for it. The `MimirRule` events name the failing group.
+
+`MimirRule.status.pushedGroups` records every rule group that may exist in Mimir,
+with its address and tenant. It is written before a push, and cleanup deletes
+exactly that list, so it needs neither the `PrometheusRule` nor the `Datasource`.
+
+If Mimir is gone for good, release the SLO by removing the finalizer. Any rules
+left in Mimir then have to be deleted by hand:
+
+```bash
+kubectl patch mimirrule my-slo --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
+### Rule group names in Mimir
+
+Groups are stored in the Mimir namespace `osko` as `<namespace>_<slo>_recording`
+and `<namespace>_<slo>_alert`. Releases up to 0.0.22 left out the Kubernetes
+namespace; the operator pushes the new names and deletes the old ones on its first
+reconcile after the upgrade. Rolling back to such a release leaves the new names
+behind in Mimir.
 
 ## Implementation Details
 

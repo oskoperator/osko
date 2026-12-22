@@ -26,6 +26,7 @@ func init() {
 
 const (
 	recordingGroupName = "test-slo_recording"
+	longGroupName      = "test-slo_recording_long"
 	alertGroupName     = "test-slo_alert"
 )
 
@@ -395,14 +396,14 @@ func TestSetupRules_RuleAndGroupCount(t *testing.T) {
 		{
 			name:          "magic alerting enabled",
 			slo:           createTestSLOWithAlerting("0.999"),
-			wantGroups:    []string{recordingGroupName, alertGroupName},
-			wantRuleCount: 23,
+			wantGroups:    []string{recordingGroupName, longGroupName, alertGroupName},
+			wantRuleCount: 27,
 		},
 		{
 			name:          "magic alerting disabled",
 			slo:           createTestSLO("0.999"),
-			wantGroups:    []string{recordingGroupName},
-			wantRuleCount: 19,
+			wantGroups:    []string{recordingGroupName, longGroupName},
+			wantRuleCount: 23,
 		},
 	}
 
@@ -443,6 +444,10 @@ func TestSetupRules_RuleBreakdown(t *testing.T) {
 	want := map[string]int{
 		"osko_slo_target":             1,
 		"osko_sli_total":              2,
+		"osko_sli_good_rate":          1,
+		"osko_sli_total_rate":         1,
+		"osko_sli_good_rate_rollup":   1,
+		"osko_sli_total_rate_rollup":  1,
 		"osko_sli_measurement":        8,
 		"osko_error_budget_burn_rate": 8,
 	}
@@ -492,28 +497,46 @@ func TestSetupRules_ExpressionLiterals(t *testing.T) {
 			want:   "vector(0.999)",
 		},
 		{
+			name:   "total rate",
+			record: "osko_sli_total_rate",
+			window: "5m",
+			want:   "sum(rate(http_requests_total[5m]))",
+		},
+		{
+			name:   "good rate",
+			record: "osko_sli_good_rate",
+			window: "5m",
+			want:   "(sum(rate(http_requests_success_total[5m])) or sum(rate(http_requests_total[5m])) * 0)",
+		},
+		{
 			name:   "sli total base window",
 			record: "osko_sli_total",
 			window: "5m",
-			want:   "sum(rate(http_requests_total[5m]))",
+			want:   "osko_sli_total_rate{" + selector5m + "}",
 		},
 		{
 			name:   "sli total reporting window derived",
 			record: "osko_sli_total",
 			window: "28d",
-			want:   "avg_over_time(osko_sli_total{" + selector5m + "}[28d])",
+			want:   "avg_over_time(osko_sli_total_rate_rollup{" + selector5m + "}[28d])",
 		},
 		{
 			name:   "sli measurement 5m",
 			record: "osko_sli_measurement",
 			window: "5m",
-			want:   "clamp_min(clamp_max(sum(rate(http_requests_success_total[5m])) / sum(rate(http_requests_total[5m])), 1), 0)",
+			want:   "clamp_min(clamp_max(osko_sli_good_rate{" + selector5m + "} / (osko_sli_total_rate{" + selector5m + "} > 0), 1), 0)",
+		},
+		{
+			name:   "sli measurement 1h derived",
+			record: "osko_sli_measurement",
+			window: "1h",
+			want:   "clamp_min(clamp_max(avg_over_time(osko_sli_good_rate{" + selector5m + "}[1h]) / (avg_over_time(osko_sli_total_rate{" + selector5m + "}[1h]) > 0), 1), 0)",
 		},
 		{
 			name:   "sli measurement 28d derived",
 			record: "osko_sli_measurement",
 			window: "28d",
-			want:   "clamp_min(clamp_max(avg_over_time(osko_sli_measurement{" + selector5m + "}[28d]), 1), 0)",
+			want:   "clamp_min(clamp_max(avg_over_time(osko_sli_good_rate_rollup{" + selector5m + "}[28d]) / (avg_over_time(osko_sli_total_rate_rollup{" + selector5m + "}[28d]) > 0), 1), 0)",
 		},
 		{
 			name:   "burn rate 1h",
@@ -591,14 +614,10 @@ func TestSetupRules_AlertForDurations(t *testing.T) {
 func TestSetupRules_BadMetricInlined(t *testing.T) {
 	groups := setupRules(t, createTestSLOWithAlerting("0.999"), createTestSLIWithBad(), "5m")
 
-	rule := ruleFor(t, groups, "osko_sli_measurement", "5m")
-	want := "clamp_min(clamp_max((sum(rate(http_requests_total[5m])) - sum(rate(http_requests_error_total[5m]))) / sum(rate(http_requests_total[5m])), 1), 0)"
+	rule := ruleFor(t, groups, "osko_sli_good_rate", "5m")
+	want := "(sum(rate(http_requests_total[5m])) - (sum(rate(http_requests_error_total[5m])) or sum(rate(http_requests_total[5m])) * 0))"
 	if rule.Expr.StrVal != want {
 		t.Errorf("bad-metric expr mismatch\n got: %s\nwant: %s", rule.Expr.StrVal, want)
-	}
-
-	if !strings.Contains(rule.Expr.StrVal, "- sum(rate(http_requests_error_total[5m]))") {
-		t.Errorf("expected inlined bad metric subtraction, got: %s", rule.Expr.StrVal)
 	}
 
 	for _, r := range allRules(groups) {
@@ -617,7 +636,7 @@ func TestSetupRules_DefaultGroupingHasNoByClause(t *testing.T) {
 		}
 	}
 
-	for _, record := range []string{"osko_sli_total", "osko_sli_measurement"} {
+	for _, record := range []string{"osko_sli_total_rate", "osko_sli_good_rate"} {
 		rule := ruleFor(t, groups, record, "5m")
 		if !strings.Contains(rule.Expr.StrVal, "sum(rate(") {
 			t.Errorf("expected %s to contain sum(rate(, got: %s", record, rule.Expr.StrVal)
@@ -631,14 +650,14 @@ func TestSetupRules_ExplicitGroupBy(t *testing.T) {
 
 	groups := setupRules(t, slo, createTestSLI(), "5m")
 
-	total := ruleFor(t, groups, "osko_sli_total", "5m")
+	total := ruleFor(t, groups, "osko_sli_total_rate", "5m")
 	if !strings.Contains(total.Expr.StrVal, "by (region, cluster)") {
 		t.Errorf("expected grouping clause in %s, got: %s", total.Record, total.Expr.StrVal)
 	}
 
-	measurement := ruleFor(t, groups, "osko_sli_measurement", "5m")
-	if !strings.Contains(measurement.Expr.StrVal, "by (region, cluster)") {
-		t.Errorf("expected grouping clause in %s, got: %s", measurement.Record, measurement.Expr.StrVal)
+	good := ruleFor(t, groups, "osko_sli_good_rate", "5m")
+	if got := strings.Count(good.Expr.StrVal, "by (region, cluster)"); got != 2 {
+		t.Errorf("expected both sides of %s to be grouped, got: %s", good.Record, good.Expr.StrVal)
 	}
 
 	for _, r := range allRules(groups) {
@@ -684,7 +703,7 @@ func TestSetupRules_ReportingWindowSliTotal(t *testing.T) {
 		groups := setupRules(t, createTestSLOWithAlerting("0.999"), createTestSLI(), "24h")
 
 		rule := ruleFor(t, groups, "osko_sli_total", "28d")
-		if strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_total{") {
+		if strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_") {
 			t.Errorf("must not derive from a base window that is itself long, got: %s", rule.Expr.StrVal)
 		}
 	})
@@ -698,7 +717,7 @@ func TestSetupRules_ReportingWindowSliTotal(t *testing.T) {
 		if got := countTotals(groups); got != 1 {
 			t.Errorf("expected exactly 1 osko_sli_total when base == reporting, got %d", got)
 		}
-		rule := ruleFor(t, groups, "osko_sli_total", "1h")
+		rule := ruleFor(t, groups, "osko_sli_total_rate", "1h")
 		want := "sum(rate(http_requests_total[1h]))"
 		if rule.Expr.StrVal != want {
 			t.Errorf("expr mismatch\n got: %s\nwant: %s", rule.Expr.StrVal, want)
@@ -738,7 +757,7 @@ func TestSetupRules_LongWindowStrategy(t *testing.T) {
 
 			for _, w := range tt.derivedNames {
 				rule := ruleFor(t, groups, "osko_sli_measurement", w)
-				hasDerived := strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_measurement{")
+				hasDerived := strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_good_rate_rollup{")
 				hasRaw := strings.Contains(rule.Expr.StrVal, "http_requests_total")
 
 				if tt.wantDerived {
@@ -755,15 +774,10 @@ func TestSetupRules_LongWindowStrategy(t *testing.T) {
 					t.Errorf("window %s: expected raw metric reference, got: %s", w, rule.Expr.StrVal)
 				}
 				if hasDerived {
-					t.Errorf("window %s: raw strategy must not derive from osko_sli_measurement, got: %s", w, rule.Expr.StrVal)
+					t.Errorf("window %s: raw strategy must not derive from recorded rates, got: %s", w, rule.Expr.StrVal)
 				}
 			}
 
-			// Short windows are always raw.
-			short := ruleFor(t, groups, "osko_sli_measurement", "5m")
-			if !strings.Contains(short.Expr.StrVal, "http_requests_total") {
-				t.Errorf("5m measurement should always be raw, got: %s", short.Expr.StrVal)
-			}
 		})
 	}
 }
@@ -773,78 +787,56 @@ func TestSetupRules_LongBaseWindowForcesRaw(t *testing.T) {
 	groups := setupRules(t, slo, createTestSLI(), "24h")
 
 	rule := ruleFor(t, groups, "osko_sli_measurement", "28d")
-	if strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_measurement{") {
+	if strings.Contains(rule.Expr.StrVal, "avg_over_time(osko_sli_") {
 		t.Errorf("a base window longer than the raw threshold must not be derived from, got: %s", rule.Expr.StrVal)
 	}
 
 	base := ruleFor(t, groups, "osko_sli_measurement", "24h")
-	if strings.Contains(base.Expr.StrVal, "avg_over_time(osko_sli_measurement{") {
+	if strings.Contains(base.Expr.StrVal, "avg_over_time(osko_sli_") {
 		t.Errorf("base window measurement must never self-reference, got: %s", base.Expr.StrVal)
 	}
 }
 
-func TestSetupRules_RecordingGroupOrdering(t *testing.T) {
-	groups := setupRules(t, createTestSLOWithAlerting("0.999"), createTestSLI(), "5m")
-	recording := groupByName(t, groups, recordingGroupName)
-
-	lastMeasurement := -1
-	firstBurnRate := len(recording.Rules)
-	baseMeasurement := -1
-	firstDerived := len(recording.Rules)
-	baseTotal := -1
-	derivedTotal := -1
-	firstMeasurement := len(recording.Rules)
-
-	for i, r := range recording.Rules {
-		switch r.Record {
-		case "osko_sli_total":
-			if strings.Contains(r.Expr.StrVal, "avg_over_time(osko_sli_total{") {
-				derivedTotal = i
-			} else {
-				baseTotal = i
+// A group evaluates its rules in order, so a rule reading a series recorded
+// further down the same group would always see the previous evaluation.
+func TestSetupRules_RulesFollowTheirInputs(t *testing.T) {
+	for _, slo := range []*openslov1.SLO{createTestSLO("0.999"), createTestSLOWithAlerting("0.999")} {
+		for _, g := range setupRules(t, slo, createTestSLI(), "5m") {
+			position := map[string]int{}
+			for i, r := range g.Rules {
+				if r.Record != "" {
+					position[r.Record+"/"+r.Labels["window"]] = i
+				}
 			}
-		case "osko_sli_measurement":
-			if i < firstMeasurement {
-				firstMeasurement = i
-			}
-			lastMeasurement = i
-			if r.Labels["window"] == "5m" {
-				baseMeasurement = i
-			}
-			if strings.Contains(r.Expr.StrVal, "avg_over_time(osko_sli_measurement{") && i < firstDerived {
-				firstDerived = i
-			}
-		case "osko_error_budget_burn_rate":
-			if i < firstBurnRate {
-				firstBurnRate = i
+			for i, r := range g.Rules {
+				expr, err := parser.ParseExpr(r.Expr.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, selectors := range parser.ExtractSelectors(expr) {
+					input := map[string]string{}
+					for _, m := range selectors {
+						input[m.Name] = m.Value
+					}
+					key := input[labels.MetricName] + "/" + input["window"]
+					if at, ok := position[key]; ok && at >= i {
+						t.Errorf("%s: rule %d (%s%s) reads %s, which is only recorded at %d", g.Name, i, r.Record, r.Alert, key, at)
+					}
+				}
 			}
 		}
 	}
+}
 
-	if recording.Rules[0].Record != "osko_slo_target" {
-		t.Errorf("expected osko_slo_target first, got %s", recording.Rules[0].Record)
-	}
-	if recording.Rules[1].Record != "osko_sli_total" || recording.Rules[2].Record != "osko_sli_total" {
-		t.Errorf("expected both osko_sli_total rules at positions 1 and 2, got %s and %s",
-			recording.Rules[1].Record, recording.Rules[2].Record)
-	}
-	if baseTotal == -1 || derivedTotal == -1 {
-		t.Fatalf("expected a base and a derived osko_sli_total (baseTotal=%d, derivedTotal=%d)", baseTotal, derivedTotal)
-	}
-	if baseTotal >= derivedTotal {
-		t.Errorf("the derived osko_sli_total must follow the base window one (baseTotal=%d, derivedTotal=%d)", baseTotal, derivedTotal)
-	}
-	if derivedTotal >= firstMeasurement {
-		t.Errorf("both osko_sli_total rules must precede the measurement rules (derivedTotal=%d, firstMeasurement=%d)", derivedTotal, firstMeasurement)
-	}
-	if lastMeasurement >= firstBurnRate {
-		t.Errorf("every burn rate rule must follow every measurement rule (lastMeasurement=%d, firstBurnRate=%d)", lastMeasurement, firstBurnRate)
-	}
-	if baseMeasurement == -1 {
-		t.Fatal("expected a base window measurement rule")
-	}
-	if firstDerived <= baseMeasurement {
-		t.Errorf("derived measurements must follow the base window measurement (baseMeasurement=%d, firstDerived=%d)", baseMeasurement, firstDerived)
+func TestSetupRules_AlertThresholdKeepsItsPrecision(t *testing.T) {
+	configured := config.Cfg
+	t.Cleanup(func() { config.Cfg = configured })
+	config.Cfg.AlertingBurnRates.PageCriticalBurnRate = 13.44
+
+	groups := setupRules(t, createTestSLOWithAlerting("0.999"), createTestSLI(), "5m")
+	alert := alertRules(groupByName(t, groups, alertGroupName))[0]
+	if got := strings.Count(alert.Expr.String(), "> 13.44"); got != 2 {
+		t.Errorf("expected both windows to compare against 13.44, got: %s", alert.Expr.String())
 	}
 }
 
@@ -1008,8 +1000,8 @@ func TestCreatePrometheusRule(t *testing.T) {
 
 	foundTarget := false
 	for _, g := range rule.Spec.Groups {
-		if g.Interval != nil {
-			t.Errorf("rule group %s must not set an interval, got %s", g.Name, *g.Interval)
+		if isLong := g.Name == longGroupName; isLong != (g.Interval != nil) {
+			t.Errorf("only %s may set an interval, got %v on %s", longGroupName, g.Interval, g.Name)
 		}
 		for _, r := range g.Rules {
 			if r.Record == "osko_slo_target" {
@@ -1113,7 +1105,7 @@ func TestSetupRules_MagicAlerting_CorrectWindowPairs(t *testing.T) {
 func TestSetupRules_GaugeMetricsUseAvgOverTime(t *testing.T) {
 	groups := setupRules(t, createTestSLO("0.999"), createTestSLIGauge(), "5m")
 
-	for _, record := range []string{"osko_sli_total", "osko_sli_measurement"} {
+	for _, record := range []string{"osko_sli_total_rate", "osko_sli_good_rate"} {
 		rule := ruleFor(t, groups, record, "5m")
 		if !strings.Contains(rule.Expr.StrVal, "avg_over_time(") {
 			t.Errorf("%s for gauge should use avg_over_time(), got: %s", record, rule.Expr.StrVal)
@@ -1127,7 +1119,7 @@ func TestSetupRules_GaugeMetricsUseAvgOverTime(t *testing.T) {
 func TestSetupRules_CounterMetricsUseRate(t *testing.T) {
 	groups := setupRules(t, createTestSLO("0.999"), createTestSLI(), "5m")
 
-	for _, record := range []string{"osko_sli_total", "osko_sli_measurement"} {
+	for _, record := range []string{"osko_sli_total_rate", "osko_sli_good_rate"} {
 		rule := ruleFor(t, groups, record, "5m")
 		if !strings.Contains(rule.Expr.StrVal, "rate(") {
 			t.Errorf("%s for counter should use rate(), got: %s", record, rule.Expr.StrVal)
@@ -1235,16 +1227,18 @@ func TestSetupRules_GroupsStayUnderMimirRuleLimit(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		slo         *openslov1.SLO
 		baseWindow  string
 		wantWindows int
 	}{
-		{name: "default base window", baseWindow: "5m", wantWindows: 8},
-		{name: "custom base window adds a window", baseWindow: "1m", wantWindows: 9},
+		{name: "default base window", slo: createTestSLOWithAlerting("0.999"), baseWindow: "5m", wantWindows: 8},
+		{name: "custom base window adds a window", slo: createTestSLOWithAlerting("0.999"), baseWindow: "1m", wantWindows: 9},
+		{name: "custom base window without alerting", slo: createTestSLO("0.999"), baseWindow: "10m", wantWindows: 9},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			groups := setupRules(t, createTestSLOWithAlerting("0.999"), createTestSLI(), tt.baseWindow)
+			groups := setupRules(t, tt.slo, createTestSLI(), tt.baseWindow)
 
 			measurements := 0
 			for _, g := range groups {
@@ -1326,7 +1320,7 @@ func TestAlertTiers_ExpressionMatchesTable(t *testing.T) {
 				t.Errorf("long_window = %q, want %q", got, w.long)
 			}
 
-			threshold := fmt.Sprintf("> %.1f", w.burnRate)
+			threshold := fmt.Sprintf("> %v", w.burnRate)
 			if n := strings.Count(rule.Expr.String(), threshold); n != 2 {
 				t.Errorf("expr %q compares against %q %d times, want 2", rule.Expr.String(), threshold, n)
 			}

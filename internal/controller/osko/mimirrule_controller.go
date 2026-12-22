@@ -2,14 +2,14 @@ package osko
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
-	"github.com/go-logr/logr"
 	mimirclient "github.com/grafana/mimir/pkg/mimirtool/client"
 	"github.com/grafana/mimir/pkg/mimirtool/rules/rwrulefmt"
-	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
 	"github.com/oskoperator/osko/internal/errors"
 	"github.com/oskoperator/osko/internal/helpers"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
@@ -34,17 +34,12 @@ type MimirRuleReconciler struct {
 	client.Client
 	Scheme             *runtime.Scheme
 	Recorder           record.EventRecorder
-	MimirClient        *mimirclient.MimirClient
 	RequeueAfterPeriod time.Duration
 }
 
 const (
-	mimirRuleNamespace      = "osko"
-	mimirRuleFinalizer      = "finalizer.osko.dev/mimir"
-	prometheusRuleFinalizer = "finalizer.osko.dev/prometheusrule"
-
-	errFinalizerAddFailed    = "Failed to add the finalizer to the"
-	errFinalizerRemoveFailed = "Failed to remove the finalizer from the"
+	mimirRuleNamespace = "osko"
+	mimirRuleFinalizer = "finalizer.osko.dev/mimir"
 )
 
 // +kubebuilder:rbac:groups=osko.dev,resources=mimirrules,verbs=get;list;watch;create;update;patch;delete
@@ -55,23 +50,8 @@ const (
 func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := ctrllog.FromContext(ctx)
 
-	slo := &openslov1.SLO{}
-	prometheusRule := &monitoringv1.PrometheusRule{}
 	mimirRule := &oskov1alpha1.MimirRule{}
-	newMimirRule := &oskov1alpha1.MimirRule{}
-
-	err := r.Get(ctx, req.NamespacedName, prometheusRule)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			log.V(1).Info("PrometheusRule resource not found. Ignoring since object must be deleted")
-			return ctrl.Result{}, nil
-		}
-		log.Error(err, "Failed to get PrometheusRule")
-		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-	}
-
-	err = r.Get(ctx, req.NamespacedName, mimirRule)
-	if err != nil {
+	if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.V(1).Info("MimirRule resource not found. Ignoring since object must be deleted")
 			return ctrl.Result{}, nil
@@ -80,157 +60,95 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	if err := r.newMimirClient(&mimirRule.Spec.ConnectionDetails); err != nil {
-		log.Error(err, "Failed to create MimirClient")
+	if !mimirRule.GetDeletionTimestamp().IsZero() {
+		return r.reconcileDelete(ctx, mimirRule)
+	}
+
+	prometheusRule := &monitoringv1.PrometheusRule{}
+	if err := r.Get(ctx, req.NamespacedName, prometheusRule); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.V(1).Info("PrometheusRule not found, waiting for the SLO controller to create it")
+			return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
+		}
+		log.Error(err, "Failed to get PrometheusRule")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	rgs, err := helpers.NewMimirRuleGroups(prometheusRule, &mimirRule.Spec.ConnectionDetails)
+	connection := mimirRule.Spec.ConnectionDetails
+	groups, err := helpers.NewMimirRuleGroups(prometheusRule, &connection)
 	if err != nil {
 		log.Error(err, "Failed to convert MimirRuleGroup")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	isMimirRuleMarkedToBeDeleted := mimirRule.GetDeletionTimestamp() != nil
-	if isMimirRuleMarkedToBeDeleted {
-		for _, rg := range rgs {
-			if err := r.deleteMimirRuleGroupAPI(log, rg.Name); err != nil {
-				log.Error(err, "Failed to delete MimirRule from the Mimir API")
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		}
-		if controllerutil.ContainsFinalizer(mimirRule, mimirRuleFinalizer) {
-			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
-					return err
-				}
-				controllerutil.RemoveFinalizer(mimirRule, mimirRuleFinalizer)
-				return r.Update(ctx, mimirRule)
-			}); err != nil {
-				log.Error(err, fmt.Sprintf("%s MimirRule", errFinalizerRemoveFailed))
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		}
-		if controllerutil.ContainsFinalizer(prometheusRule, prometheusRuleFinalizer) {
-			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, types.NamespacedName{Name: prometheusRule.Name, Namespace: prometheusRule.Namespace}, prometheusRule); err != nil {
-					return err
-				}
-				controllerutil.RemoveFinalizer(prometheusRule, prometheusRuleFinalizer)
-				return r.Update(ctx, prometheusRule)
-			}); err != nil {
-				log.Error(err, fmt.Sprintf("%s PrometheusRule", errFinalizerRemoveFailed))
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		}
-		return ctrl.Result{}, nil
-	}
-
-	if apierrors.IsNotFound(err) {
-		log.V(1).Info("MimirRule not found. Let's make one.")
-		mimirRule, err = helpers.NewMimirRule(slo, prometheusRule, &mimirRule.Spec.ConnectionDetails)
-
-		if err = r.Create(ctx, mimirRule); err != nil {
-			r.Recorder.Event(mimirRule, "Error", "FailedToCreateMimirRule", "Failed to create Mimir Rule")
-			if statusErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
-					return err
-				}
-				return r.Status().Update(ctx, mimirRule)
-			}); statusErr != nil {
-				log.Error(statusErr, "Failed to update MimirRule status")
-				return ctrl.Result{}, errors.Transient(statusErr, 5*time.Second)
-			}
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
-		log.V(1).Info("MimirRule created successfully")
-		r.Recorder.Event(mimirRule, "Normal", "MimirRuleCreated", "MimirRule created successfully")
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
-				return err
-			}
-			mimirRule.Status.Ready = "True"
-			return r.Status().Update(ctx, mimirRule)
-		}); err != nil {
-			log.Error(err, "Failed to update MimirRule ready status")
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
-		return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
-	}
-
-	for _, ref := range mimirRule.ObjectMeta.OwnerReferences {
-		if ref.Kind == "SLO" {
-			sloNamespacedName := types.NamespacedName{
-				Name:      ref.Name,
-				Namespace: req.Namespace,
-			}
-
-			if err := r.Get(ctx, sloNamespacedName, slo); err != nil {
-				log.Error(err, "Failed to get SLO")
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		}
-	}
-
-	for _, rg := range rgs {
-		if err := r.createMimirRuleGroupAPI(log, &rg); err != nil {
-			log.Error(err, "Failed to create MimirRuleGroup")
-			// Ready otherwise tracks only the Kubernetes object, so it stays
-			// True while Mimir has rejected the group and holds no rules.
-			if statusErr := r.setReady(ctx, req.NamespacedName, "False"); statusErr != nil {
-				log.Error(statusErr, "Failed to mark MimirRule not ready")
-			}
-			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupPushFailed",
-				fmt.Sprintf("Failed to push rule group %q to Mimir: %v", rg.Name, err))
+	if controllerutil.AddFinalizer(mimirRule, mimirRuleFinalizer) {
+		if err := r.Update(ctx, mimirRule); err != nil {
+			log.Error(err, "Failed to add the finalizer to the MimirRule")
 			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 		}
 	}
 
-	if err := r.setReady(ctx, req.NamespacedName, "True"); err != nil {
-		log.Error(err, "Failed to mark MimirRule ready")
+	previous := pushedGroups(mimirRule)
+	desired := make([]oskov1alpha1.PushedRuleGroup, 0, len(groups))
+	for _, group := range groups {
+		desired = append(desired, pushedGroup(group.Name, &connection))
 	}
-
-	if !controllerutil.ContainsFinalizer(mimirRule, mimirRuleFinalizer) {
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
-				return err
-			}
-			if controllerutil.ContainsFinalizer(mimirRule, mimirRuleFinalizer) {
-				return nil
-			}
-			controllerutil.AddFinalizer(mimirRule, mimirRuleFinalizer)
-			return r.Update(ctx, mimirRule)
-		}); err != nil {
-			log.Error(err, fmt.Sprintf("%s MimirRule", errFinalizerAddFailed))
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	recorded := slices.Clone(previous)
+	for _, group := range desired {
+		if !slices.Contains(recorded, group) {
+			recorded = append(recorded, group)
 		}
 	}
 
-	if !controllerutil.ContainsFinalizer(prometheusRule, prometheusRuleFinalizer) {
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, types.NamespacedName{Name: prometheusRule.Name, Namespace: prometheusRule.Namespace}, prometheusRule); err != nil {
-				return err
-			}
-			if controllerutil.ContainsFinalizer(prometheusRule, prometheusRuleFinalizer) {
-				return nil
-			}
-			controllerutil.AddFinalizer(prometheusRule, prometheusRuleFinalizer)
-			return r.Update(ctx, prometheusRule)
-		}); err != nil {
-			log.Error(err, fmt.Sprintf("%s PrometheusRule", errFinalizerAddFailed))
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
-	}
-
-	log.V(1).Info("MimirRule already exists, we should update it.")
-	newMimirRule, err = helpers.NewMimirRule(slo, prometheusRule, &mimirRule.Spec.ConnectionDetails)
-	if err != nil {
-		log.Error(err, "Failed to create new MimirRule")
+	// Recorded before pushing: a crash or a rejected group must never leave rules
+	// in Mimir that cleanup does not know about.
+	if err := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
+		status.PushedGroups = recorded
+	}); err != nil {
+		log.Error(err, "Failed to record the groups about to be pushed")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	compareResult := reflect.DeepEqual(mimirRule.Spec, newMimirRule.Spec)
-	if compareResult {
+	mimirClient, err := newMimirClient(connection.Address, connection.TargetTenant)
+	if err != nil {
+		log.Error(err, "Failed to create MimirClient")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+	for i := range groups {
+		if err := createMimirRuleGroupAPI(ctx, mimirClient, &groups[i]); err != nil {
+			log.Error(err, "Failed to create MimirRuleGroup", "group", groups[i].Name)
+			if statusErr := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
+				status.Ready = "False"
+			}); statusErr != nil {
+				log.Error(statusErr, "Failed to mark MimirRule not ready")
+			}
+			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupPushFailed",
+				fmt.Sprintf("Failed to push rule group %q to Mimir: %v", groups[i].Name, err))
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+
+	for _, group := range previous {
+		if slices.Contains(desired, group) {
+			continue
+		}
+		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
+			log.Error(err, "Failed to delete a stale rule group", "group", group.Name)
+			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
+				fmt.Sprintf("Failed to delete stale rule group %q from Mimir: %v", group.Name, err))
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+
+	if err := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
+		status.PushedGroups = desired
+		status.Ready = "True"
+	}); err != nil {
+		log.Error(err, "Failed to update MimirRule status")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+
+	if reflect.DeepEqual(mimirRule.Spec.Groups, groups) {
 		log.V(1).Info("MimirRule is up to date")
 		return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
 	}
@@ -239,69 +157,101 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
 			return err
 		}
-		newMimirRule.ResourceVersion = mimirRule.ResourceVersion
-		return r.Update(ctx, newMimirRule)
+		mimirRule.Labels = prometheusRule.Labels
+		mimirRule.Annotations = prometheusRule.Annotations
+		mimirRule.Spec.Groups = groups
+		return r.Update(ctx, mimirRule)
 	}); err != nil {
 		log.Error(err, "Failed to update MimirRule")
-		mimirRule.Status.Ready = "False"
-		if statusErr := r.Status().Update(ctx, mimirRule); statusErr != nil {
-			log.Error(statusErr, "Failed to update SLO status")
-		}
-		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-	}
-
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.Get(ctx, req.NamespacedName, mimirRule); err != nil {
-			return err
-		}
-		mimirRule.Status.Ready = "True"
-		return r.Status().Update(ctx, mimirRule)
-	}); err != nil {
-		log.Error(err, "Failed to update MimirRule ready status")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
 	r.Recorder.Event(mimirRule, "Normal", "MimirRuleUpdated", "MimirRule updated successfully")
-
 	log.V(1).Info("MimirRule reconciled")
 	return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
 }
 
-// setReady reflects whether Mimir currently holds this MimirRule's groups. It
-// must be driven from the push result, not the Kubernetes object lifecycle: an
-// unchanged spec returns early from Reconcile, so without an explicit success
-// path the status would latch on the last failure.
-func (r *MimirRuleReconciler) setReady(ctx context.Context, name types.NamespacedName, ready string) error {
+// reconcileDelete works from the MimirRule alone: the PrometheusRule and the
+// Datasource may already be gone by the time it runs.
+func (r *MimirRuleReconciler) reconcileDelete(ctx context.Context, mimirRule *oskov1alpha1.MimirRule) (ctrl.Result, error) {
+	log := ctrllog.FromContext(ctx)
+
+	if !controllerutil.ContainsFinalizer(mimirRule, mimirRuleFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	for _, group := range pushedGroups(mimirRule) {
+		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
+			log.Error(err, "Failed to delete MimirRule from the Mimir API", "group", group.Name)
+			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
+				fmt.Sprintf("Failed to delete rule group %q from Mimir: %v", group.Name, err))
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+
+	controllerutil.RemoveFinalizer(mimirRule, mimirRuleFinalizer)
+	if err := r.Update(ctx, mimirRule); err != nil {
+		log.Error(err, "Failed to remove the finalizer from the MimirRule")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+	return ctrl.Result{}, nil
+}
+
+func pushedGroup(name string, connection *oskov1alpha1.ConnectionDetails) oskov1alpha1.PushedRuleGroup {
+	return oskov1alpha1.PushedRuleGroup{Name: name, Address: connection.Address, TargetTenant: connection.TargetTenant}
+}
+
+// pushedGroups returns the groups this MimirRule may hold in Mimir. Releases up
+// to 0.0.22 recorded nothing and pushed names without a namespace. They also
+// left "<slo>_alert" behind when magic alerting was turned off, so both names
+// are returned for them whatever the spec says now.
+func pushedGroups(mimirRule *oskov1alpha1.MimirRule) []oskov1alpha1.PushedRuleGroup {
+	if len(mimirRule.Status.PushedGroups) > 0 {
+		return mimirRule.Status.PushedGroups
+	}
+	legacyRecording := mimirRule.Name + "_recording"
+	if !slices.ContainsFunc(mimirRule.Spec.Groups, func(group oskov1alpha1.RuleGroup) bool {
+		return group.Name == legacyRecording
+	}) {
+		return nil
+	}
+	connection := &mimirRule.Spec.ConnectionDetails
+	return []oskov1alpha1.PushedRuleGroup{
+		pushedGroup(legacyRecording, connection),
+		pushedGroup(mimirRule.Name+"_alert", connection),
+	}
+}
+
+// updateStatus skips the write when nothing changed, because every status write
+// wakes this controller again.
+func (r *MimirRuleReconciler) updateStatus(ctx context.Context, name types.NamespacedName, mutate func(*oskov1alpha1.MimirRuleStatus)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		mimirRule := &oskov1alpha1.MimirRule{}
 		if err := r.Get(ctx, name, mimirRule); err != nil {
 			return err
 		}
-		if mimirRule.Status.Ready == ready {
+		before := mimirRule.Status.DeepCopy()
+		mutate(&mimirRule.Status)
+		if reflect.DeepEqual(before, &mimirRule.Status) {
 			return nil
 		}
-		mimirRule.Status.Ready = ready
 		return r.Status().Update(ctx, mimirRule)
 	})
 }
 
-func (r *MimirRuleReconciler) newMimirClient(connectionDetails *oskov1alpha1.ConnectionDetails) error {
-	mClientConfig := helpers.MimirClientConfig{
-		Address:  connectionDetails.Address,
-		TenantId: connectionDetails.TargetTenant,
-	}
-
-	mimirClient, err := mClientConfig.NewMimirClient()
-	if err != nil {
-		return err
-	}
-
-	r.MimirClient = mimirClient
-
-	return nil
+func newMimirClient(address, tenant string) (*mimirclient.MimirClient, error) {
+	mClientConfig := helpers.MimirClientConfig{Address: address, TenantId: tenant}
+	return mClientConfig.NewMimirClient()
 }
 
-func (r *MimirRuleReconciler) createMimirRuleGroupAPI(log logr.Logger, rule *oskov1alpha1.RuleGroup) error {
+func ignoreMimirNotFound(err error) error {
+	if stderrors.Is(err, mimirclient.ErrResourceNotFound) {
+		return nil
+	}
+	return err
+}
+
+func createMimirRuleGroupAPI(ctx context.Context, mimirClient *mimirclient.MimirClient, rule *oskov1alpha1.RuleGroup) error {
 	var mimirRuleNodes []rulefmt.RuleNode
 	mimirRuleNode := rulefmt.RuleNode{}
 	for _, r := range rule.Rules {
@@ -323,7 +273,7 @@ func (r *MimirRuleReconciler) createMimirRuleGroupAPI(log logr.Logger, rule *osk
 			if r.For != nil {
 				parsedDuration, err := model.ParseDuration(string(*r.For))
 				if err != nil {
-					return nil
+					return err
 				}
 				modelDuration = parsedDuration
 			}
@@ -343,31 +293,33 @@ func (r *MimirRuleReconciler) createMimirRuleGroupAPI(log logr.Logger, rule *osk
 		mimirRuleNodes = append(mimirRuleNodes, mimirRuleNode)
 	}
 
-	log.V(1).Info("Source tenants", "SourceTenants", rule.SourceTenants)
+	var interval model.Duration
+	if rule.Interval != "" {
+		parsed, err := model.ParseDuration(string(rule.Interval))
+		if err != nil {
+			return err
+		}
+		interval = parsed
+	}
 
 	mimirRule := rwrulefmt.RuleGroup{
 		RuleGroup: rulefmt.RuleGroup{
 			Name:          rule.Name,
+			Interval:      interval,
 			Rules:         mimirRuleNodes,
 			SourceTenants: rule.SourceTenants,
 		},
 	}
 
-	err := r.MimirClient.CreateRuleGroup(context.Background(), mimirRuleNamespace, mimirRule)
-	if err != nil {
-		log.Error(err, "Failed to create rule group")
-		return err
-	}
-
-	return nil
+	return mimirClient.CreateRuleGroup(ctx, mimirRuleNamespace, mimirRule)
 }
 
-func (r *MimirRuleReconciler) deleteMimirRuleGroupAPI(log logr.Logger, name string) error {
-	if err := r.MimirClient.DeleteRuleGroup(context.Background(), mimirRuleNamespace, name); err != nil {
-		log.Error(err, "Failed to delete rule group")
+func deleteMimirRuleGroupAPI(ctx context.Context, group oskov1alpha1.PushedRuleGroup) error {
+	mimirClient, err := newMimirClient(group.Address, group.TargetTenant)
+	if err != nil {
 		return err
 	}
-	return nil
+	return ignoreMimirNotFound(mimirClient.DeleteRuleGroup(ctx, mimirRuleNamespace, group.Name))
 }
 
 // SetupWithManager sets up the controller with the Manager.

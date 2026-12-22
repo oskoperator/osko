@@ -59,9 +59,10 @@ type SLOSpec struct {
 	// +kubebuilder:validation:MaxItems=1
 	TimeWindow []TimeWindowSpec `json:"timeWindow,omitempty"`
 	// +kubebuilder:validation:Enum=Occurrences;Timeslices;RatioTimeslices
-	BudgetingMethod string           `json:"budgetingMethod,omitempty"`
-	Objectives      []ObjectivesSpec `json:"objectives,omitempty"`
-	AlertPolicies   []SLOAlertPolicy `json:"alertPolicies,omitempty"`
+	BudgetingMethod string `json:"budgetingMethod,omitempty"`
+	// +kubebuilder:validation:MinItems=1
+	Objectives    []ObjectivesSpec `json:"objectives,omitempty"`
+	AlertPolicies []SLOAlertPolicy `json:"alertPolicies,omitempty"`
 }
 
 // SLOStatus defines the observed state of SLO

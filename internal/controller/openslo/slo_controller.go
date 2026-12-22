@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -33,6 +34,8 @@ const (
 	errDatasourceRef   = "Unable to get Datasource. Check if the referenced datasource exists."
 	mimirRuleFinalizer = "finalizer.mimir.osko.dev"
 	sloFinalizer       = "finalizer.slo.osko.dev"
+
+	cleanupRecheckPeriod = 10 * time.Second
 )
 
 // SLOReconciler reconciles a SLO object
@@ -69,10 +72,14 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	// Handle deletion
 	if slo.DeletionTimestamp != nil {
 		if controllerutil.ContainsFinalizer(slo, sloFinalizer) {
-			log.Info("Cleaning up SLO resources before deletion")
-			if err := r.cleanupSLOResources(ctx, slo); err != nil {
+			pending, err := r.cleanupSLOResources(ctx, slo)
+			if err != nil {
 				log.Error(err, "Failed to cleanup SLO resources")
 				return ctrl.Result{}, err
+			}
+			if pending {
+				log.Info("Waiting for the SLO's rules to be removed from Mimir")
+				return ctrl.Result{RequeueAfter: cleanupRecheckPeriod}, nil
 			}
 			controllerutil.RemoveFinalizer(slo, sloFinalizer)
 			if err := r.Update(ctx, slo); err != nil {
@@ -269,13 +276,8 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 				}
 				slo.Status.Ready = "True"
-				mimirRule.Status.Ready = "True"
 				if err := r.Status().Update(ctx, slo); err != nil {
 					log.Error(err, "Failed to update SLO ready status")
-					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-				}
-				if err := r.Status().Update(ctx, mimirRule); err != nil {
-					log.Error(err, "Failed to update MimirRule ready status")
 					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 				}
 				return ctrl.Result{}, nil
@@ -340,15 +342,6 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 				}
 
-				if err := controllerutil.SetOwnerReference(slo, alertManagerConfig, r.Scheme); err != nil {
-					log.Error(err, "Failed to set owner reference for AlertManagerConfig")
-					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-				}
-				if err := r.Update(ctx, alertManagerConfig); err != nil {
-					log.Error(err, "Failed to update AlertManagerConfig with owner reference")
-					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-				}
-
 				log.V(1).Info("AlertManagerConfig created successfully")
 				if r.Recorder != nil {
 					r.Recorder.Event(slo, "Normal", "AlertManagerConfigCreated", "AlertManagerConfig created successfully")
@@ -386,23 +379,8 @@ func (r *SLOReconciler) deleteUnjustifiedResource(
 ) error {
 	log := ctrllog.FromContext(ctx)
 
-	if err := r.Get(ctx, key, obj); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-
-	if !isOwnedBySLO(obj, slo) {
-		log.V(1).Info("Not deleting resource this SLO does not own",
-			"name", key.Name, "namespace", key.Namespace)
-		return nil
-	}
-
-	if err := r.Delete(ctx, obj); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
+	found, err := r.deleteOwned(ctx, slo, obj, key)
+	if err != nil || !found {
 		return err
 	}
 
@@ -414,9 +392,34 @@ func (r *SLOReconciler) deleteUnjustifiedResource(
 	return nil
 }
 
+// deleteOwned deletes an object this SLO owns and reports whether it was still
+// there. An object owned by something else counts as absent.
+func (r *SLOReconciler) deleteOwned(ctx context.Context, slo *openslov1.SLO, obj client.Object, key types.NamespacedName) (bool, error) {
+	if err := r.Get(ctx, key, obj); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if !isOwnedBySLO(obj, slo) {
+		ctrllog.FromContext(ctx).V(1).Info("Not deleting resource this SLO does not own",
+			"name", key.Name, "namespace", key.Namespace)
+		return false, nil
+	}
+	if !obj.GetDeletionTimestamp().IsZero() {
+		return true, nil
+	}
+	return true, client.IgnoreNotFound(r.Delete(ctx, obj))
+}
+
 // isOwnedBySLO matches on kind and name rather than UID because the SLO
 // controller uses SetOwnerReference, which does not mark a controller.
+//
+// Releases up to 0.0.22 could lose the owner reference of a generated
+// AlertManagerConfig to a write conflict, so an object without any owner is
+// recognised by the labels OSKO gave it.
 func isOwnedBySLO(obj client.Object, slo *openslov1.SLO) bool {
+	if len(obj.GetOwnerReferences()) == 0 {
+		labels := obj.GetLabels()
+		return labels["app.kubernetes.io/managed-by"] == "osko-controller" && labels["osko.dev/slo"] == slo.Name
+	}
 	for _, ref := range obj.GetOwnerReferences() {
 		if ref.Kind == "SLO" && ref.Name == slo.Name {
 			return true
@@ -472,9 +475,9 @@ func (r *SLOReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&openslov1.SLO{}).
 		Owns(&monitoringv1.PrometheusRule{}).
-		Owns(&oskov1alpha1.MimirRule{}).
-		Owns(&openslov1.SLI{}).                   // Own inline SLIs
-		Owns(&oskov1alpha1.AlertManagerConfig{}). // Own AlertManagerConfigs
+		Owns(&oskov1alpha1.MimirRule{}, builder.MatchEveryOwner).
+		Owns(&openslov1.SLI{}).                                            // Own inline SLIs
+		Owns(&oskov1alpha1.AlertManagerConfig{}, builder.MatchEveryOwner). // Own AlertManagerConfigs
 		Watches(
 			&openslov1.SLI{},
 			handler.EnqueueRequestsFromMapFunc(r.findObjectsForSli()),
@@ -552,16 +555,26 @@ func (r *SLOReconciler) createOrUpdateInlineSLI(ctx context.Context, slo *opensl
 	return sli, nil
 }
 
-// cleanupSLOResources performs cleanup before SLO deletion
-func (r *SLOReconciler) cleanupSLOResources(ctx context.Context, slo *openslov1.SLO) error {
-	log := ctrllog.FromContext(ctx)
-
-	// Cleanup any external resources here (e.g., Mimir rules, AlertManager configs)
-	// The owned resources (PrometheusRule, MimirRule, inline SLI, AlertManagerConfig) will be cleaned up automatically
-	// via garbage collection due to owner references
-
-	log.Info("SLO cleanup completed", "slo", slo.Name)
-	return nil
+// cleanupSLOResources deletes the owned objects that hold state in Mimir and
+// reports whether any still exists. Their finalizers do the Mimir cleanup, so
+// the SLO stays until its rules have stopped evaluating. The remaining owned
+// objects are left to garbage collection.
+func (r *SLOReconciler) cleanupSLOResources(ctx context.Context, slo *openslov1.SLO) (pending bool, err error) {
+	owned := []struct {
+		obj  client.Object
+		name string
+	}{
+		{&oskov1alpha1.MimirRule{}, slo.Name},
+		{&oskov1alpha1.AlertManagerConfig{}, fmt.Sprintf("%s-alerting", slo.Name)},
+	}
+	for _, o := range owned {
+		found, err := r.deleteOwned(ctx, slo, o.obj, types.NamespacedName{Name: o.name, Namespace: slo.Namespace})
+		if err != nil {
+			return false, err
+		}
+		pending = pending || found
+	}
+	return pending, nil
 }
 
 // createAlertManagerConfig creates an AlertManagerConfig for SLO with magic alerting
@@ -585,6 +598,10 @@ func (r *SLOReconciler) createAlertManagerConfig(ctx context.Context, slo *opens
 				Namespace: slo.Namespace,
 			},
 		},
+	}
+
+	if err := controllerutil.SetOwnerReference(slo, alertManagerConfig, r.Scheme); err != nil {
+		return nil, fmt.Errorf("failed to set owner reference: %w", err)
 	}
 
 	return alertManagerConfig, nil

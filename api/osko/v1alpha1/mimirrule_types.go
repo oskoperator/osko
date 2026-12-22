@@ -16,8 +16,19 @@ type MimirRuleSpec struct {
 	Groups []RuleGroup `json:"groups"`
 }
 
+// PushedRuleGroup locates a rule group OSKO wrote to a Mimir tenant.
+type PushedRuleGroup struct {
+	Name         string `json:"name"`
+	Address      string `json:"address"`
+	TargetTenant string `json:"targetTenant,omitempty"`
+}
+
 // MimirRuleStatus defines the observed state of MimirRule
 type MimirRuleStatus struct {
+	// PushedGroups lists every rule group that may exist in Mimir because of this
+	// object. It is written before a push, and is what cleanup deletes.
+	PushedGroups []PushedRuleGroup `json:"pushedGroups,omitempty"`
+
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	LastEvaluationTime metav1.Time        `json:"lastEvaluationTime,omitempty"`
 	Ready              string             `json:"ready,omitempty"`

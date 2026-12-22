@@ -30,6 +30,8 @@ An SLO with magic alerting enabled produces two groups, sized by the number of d
 <slo>_alert       4 + W rules   (osko_error_budget_burn_rate, burn-rate alerts)
 ```
 
+In Mimir both names are prefixed with the SLO's Kubernetes namespace, as `<namespace>_<slo>_recording`.
+
 `W` is the seven fixed alerting windows (`5m`, `30m`, `1h`, `2h`, `6h`, `24h`, `3d`) plus the SLO's base and reporting windows where those differ. The defaults give `W = 8`, so 11 and 12 rules. A group limit of 20 therefore allows `W ≤ 16`; a custom `osko.dev/baseWindow` or an unusual `timeWindow` adds at most two.
 
 Without magic alerting the burn-rate rules stay in the recording group, giving one group of `3 + 2W` rules and a lower ceiling of `W ≤ 8`.

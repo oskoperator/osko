@@ -194,6 +194,25 @@ spec:
               lastEvaluationTime:
                 format: date-time
                 type: string
+              pushedGroups:
+                description: |-
+                  PushedGroups lists every rule group that may exist in Mimir because of this
+                  object. It is written before a push, and is what cleanup deletes.
+                items:
+                  description: PushedRuleGroup locates a rule group OSKO wrote to
+                    a Mimir tenant.
+                  properties:
+                    address:
+                      type: string
+                    name:
+                      type: string
+                    targetTenant:
+                      type: string
+                  required:
+                  - address
+                  - name
+                  type: object
+                type: array
               ready:
                 type: string
             type: object

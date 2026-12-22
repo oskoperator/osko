@@ -15,6 +15,7 @@ import (
 	"reflect"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -22,6 +23,8 @@ import (
 const (
 	objectiveRef = ".metaData.ownerReferences.name"
 	errGetSLI    = "could not get SLI Object"
+
+	legacyFinalizer = "finalizer.osko.dev/prometheusrule"
 )
 
 // prometheusRuleNeedsUpdate reports whether the stored PrometheusRule differs
@@ -65,6 +68,17 @@ func (r *PrometheusRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		log.Error(err, "Failed to get PrometheusRule")
 		return ctrl.Result{}, err
+	}
+
+	// Releases up to 0.0.22 set this finalizer and nothing else removes it.
+	if controllerutil.RemoveFinalizer(prometheusRule, legacyFinalizer) {
+		if err := r.Update(ctx, prometheusRule); err != nil {
+			log.Error(err, "Failed to remove the legacy finalizer")
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+	}
+	if !prometheusRule.GetDeletionTimestamp().IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// check if the PrometheusRule is owned by an SLO
@@ -121,63 +135,6 @@ func (r *PrometheusRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
-	if apierrors.IsNotFound(err) {
-		log.V(1).Info("PrometheusRule not found. Let's make one.")
-		prometheusRule, err = helpers.CreatePrometheusRule(slo, sli)
-		if err != nil {
-			err = utils.UpdateStatus(ctx, slo, r.Client, "Ready", metav1.ConditionFalse, "Failed to create Prometheus Rule")
-			if err != nil {
-				log.Error(err, "Failed to update SLO status")
-				return ctrl.Result{}, err
-			}
-			log.Error(err, "Failed to create new PrometheusRule")
-			return ctrl.Result{}, err
-		}
-		if err := r.Create(ctx, prometheusRule); err != nil {
-			r.Recorder.Event(slo, "Error", "FailedToCreatePrometheusRule", "Failed to create Prometheus Rule")
-			if statusErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, prometheusRule); err != nil {
-					return err
-				}
-				return r.Status().Update(ctx, prometheusRule)
-			}); statusErr != nil {
-				log.Error(statusErr, "Failed to update SLO status")
-				slo.Status.Ready = "Failed"
-				if statusErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-					sloNamespacedName := types.NamespacedName{
-						Name:      slo.Name,
-						Namespace: slo.Namespace,
-					}
-					if err := r.Get(ctx, sloNamespacedName, slo); err != nil {
-						return err
-					}
-					return r.Status().Update(ctx, slo)
-				}); statusErr != nil {
-					log.Error(statusErr, "Failed to update SLO ready status")
-					return ctrl.Result{}, statusErr
-				}
-				return ctrl.Result{}, statusErr
-			}
-		} else {
-			log.V(1).Info("PrometheusRule created successfully")
-			r.Recorder.Event(slo, "Normal", "PrometheusRuleCreated", "PrometheusRule created successfully")
-			if statusErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				sloNamespacedName := types.NamespacedName{
-					Name:      slo.Name,
-					Namespace: slo.Namespace,
-				}
-				if err := r.Get(ctx, sloNamespacedName, slo); err != nil {
-					return err
-				}
-				slo.Status.Ready = "True"
-				return r.Status().Update(ctx, slo)
-			}); statusErr != nil {
-				log.Error(statusErr, "Failed to update SLO ready status")
-				return ctrl.Result{}, nil
-			}
-		}
-	}
-
 	// Update PrometheusRule
 	// This is the main logic for the PrometheusRule update
 	// Here we should take the existing PrometheusRule and update it with the new one
@@ -199,6 +156,7 @@ func (r *PrometheusRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			return err
 		}
 		newPrometheusRule.ResourceVersion = prometheusRule.ResourceVersion
+		newPrometheusRule.Finalizers = prometheusRule.Finalizers
 		return r.Update(ctx, newPrometheusRule)
 	}); err != nil {
 		log.Error(err, "Failed to update PrometheusRule")

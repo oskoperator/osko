@@ -366,6 +366,10 @@ func validateTarget(target float64) error {
 // syntactically invalid or silently wrong PromQL. These messages surface on the
 // SLO status, so they name both the offending value and the fix.
 func (mrs *MonitoringRuleSet) validateSpec() error {
+	if len(mrs.Slo.Spec.Objectives) == 0 {
+		return fmt.Errorf("spec.objectives needs at least one objective with a target: %w", errors.ErrInvalidTarget)
+	}
+
 	budgetingMethod := mrs.Slo.Spec.BudgetingMethod
 	if budgetingMethod != "" && budgetingMethod != budgetingMethodOccurrences {
 		return fmt.Errorf(

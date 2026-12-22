@@ -83,13 +83,9 @@ func (r *PrometheusRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
-	// if not, check if we are supposed to manage it or not
-	if reflect.DeepEqual(slo, &openslov1.SLO{}) {
-		value, found := prometheusRule.ObjectMeta.Labels["osko.dev/manage"]
-		if !found || value != "true" {
-			log.Info("Not managing a PrometheusRule unrelated to osko")
-			return ctrl.Result{}, nil
-		}
+	if slo.Name == "" {
+		log.V(1).Info("Not managing a PrometheusRule unrelated to osko")
+		return ctrl.Result{}, nil
 	}
 
 	// Get SLI from SLO's ref

@@ -493,6 +493,7 @@ spec:
                     value:
                       type: string
                   type: object
+                minItems: 1
                 type: array
               service:
                 type: string

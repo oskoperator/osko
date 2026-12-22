@@ -146,6 +146,26 @@ spec:
                         description:
                           maxLength: 1050
                           type: string
+                        pagerduty:
+                          description: PagerDuty sends the alerts to a PagerDuty service.
+                          properties:
+                            routingKeySecretRef:
+                              description: SecretKeyRef selects a key of a Secret
+                                in the namespace of the object using it.
+                              properties:
+                                key:
+                                  minLength: 1
+                                  type: string
+                                name:
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - key
+                              - name
+                              type: object
+                          required:
+                          - routingKeySecretRef
+                          type: object
                         target:
                           type: string
                       type: object

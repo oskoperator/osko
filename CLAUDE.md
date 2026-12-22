@@ -49,15 +49,16 @@ Controllers are organized by API group:
 - `internal/controller/monitoring.coreos.com/`: Controllers for Prometheus Operator resources
 
 ### Key Controllers
-- **SLO Controller** (`slo_controller.go`): Main controller implementing ownership model, creates PrometheusRules, MimirRules, inline SLIs, and AlertManagerConfigs
+- **SLO Controller** (`slo_controller.go`): Main controller implementing ownership model, creates PrometheusRules, MimirRules and inline SLIs
 - **SLI Controller**: Manages Service Level Indicators
 - **Datasource Controller**: Manages data source connections (Mimir, Cortex)
 - **MimirRule Controller**: Manages Mimir-specific rule configurations
-- **AlertManagerConfig Controller**: Manages AlertManager routing configurations
+- **TenantAlertmanager Controller**: Generates a tenant's Alertmanager configuration from alert policies, for the Datasource with `spec.alerting.managed`
+- **AlertManagerConfig Controller**: Pushes a hand-written Alertmanager configuration from a Secret
 
 ### Ownership Model
 OSKO implements a comprehensive ownership model:
-- **Owned Resources** (cascading deletion): inline SLIs, PrometheusRules, MimirRules, AlertManagerConfigs
+- **Owned Resources** (cascading deletion): inline SLIs, PrometheusRules, MimirRules
 - **Referenced Resources** (preserved): shared Datasources, referenced SLIs, AlertPolicies
 - Uses Kubernetes finalizers for proper cleanup of external system resources
 
@@ -66,7 +67,7 @@ OSKO implements a comprehensive ownership model:
 SLO -> SLI (inline or referenced) -> Datasource
 SLO -> PrometheusRule (owned)
 SLO -> MimirRule (owned)
-SLO -> AlertManagerConfig (owned, when magicAlerting enabled)
+Datasource (alerting.managed) -> tenant Alertmanager configuration, from the alert policies of its SLOs
 ```
 
 ## Key Directories
@@ -93,7 +94,7 @@ SLO -> AlertManagerConfig (owned, when magicAlerting enabled)
 - Built with Kubebuilder
 
 ### Magic Alerting
-SLOs can enable automatic AlertManager configuration via the `osko.dev/magicAlerting: "true"` annotation, which creates owned AlertManagerConfig resources for alert routing.
+The `osko.dev/magicAlerting: "true"` annotation creates burn-rate alerts for an SLO. Their routing is generated per tenant, see `docs/alertmanager-configs.md`.
 
 ### Inline vs Referenced SLIs
 - **Inline SLIs** (defined in `spec.indicator`): Created and owned by the SLO
@@ -102,4 +103,4 @@ SLOs can enable automatic AlertManager configuration via the `osko.dev/magicAler
 ### External Systems Integration
 - **Mimir/Cortex**: Via MimirRule controller and connection details
 - **Prometheus**: Via PrometheusRule resources compatible with prometheus-operator
-- **AlertManager**: Via AlertManagerConfig for routing configuration
+- **AlertManager**: Via the managing Datasource or a hand-written AlertManagerConfig, one writer per tenant

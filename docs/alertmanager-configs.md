@@ -1,56 +1,139 @@
 # Alertmanager configs
 
-When an SLO carries `osko.dev/magicAlerting: "true"`, OSKO creates an
-`AlertManagerConfig` resource for it. That resource does **not** contain the
-Alertmanager configuration — it points at a Secret you supply. OSKO reads the
-Secret and pushes its contents to the datasource's Alertmanager.
+Mimir holds **one Alertmanager configuration per tenant**, and every write replaces
+all of it. OSKO therefore lets exactly one object write it:
 
-Without that Secret the `AlertManagerConfig` stays `Ready=False` with
-`Secret from secretRef not found`, and no routing is ever configured.
+- a `Datasource` with `spec.alerting.managed: true`, for which OSKO generates the
+  configuration from the alert policies of the tenant's SLOs, or
+- one hand-written `AlertManagerConfig`, which pushes a Secret you supply.
 
-## The naming is not symmetric
+Without either, OSKO never touches the tenant's configuration. The burn-rate alerts
+still fire; routing them is up to whoever manages that configuration.
 
-For an SLO named `my-slo`, OSKO creates:
+## Letting OSKO generate the configuration
 
-| Resource | Name |
+> **This replaces the tenant's whole configuration**, including routes and receivers
+> OSKO did not create. Save the current one first:
+> `curl -s -H "X-Scope-OrgID: <tenant>" http://<mimir>/api/v1/alerts`
+
+Mark one Datasource per tenant as the owner, and name the targets that receive
+everything no alert policy routes, including alerts that do not come from an SLO:
+
+```yaml
+apiVersion: openslo.com/v1
+kind: Datasource
+metadata:
+  name: mimir
+  namespace: monitoring
+spec:
+  type: mimir
+  connectionDetails:
+    address: http://mimir.monitoring.svc
+    targetTenant: infra
+  alerting:
+    managed: true
+    defaultTargetRefs: [on-call]
+---
+apiVersion: openslo.com/v1
+kind: AlertNotificationTarget
+metadata:
+  name: on-call
+  namespace: monitoring
+spec:
+  pagerduty:
+    routingKeySecretRef:
+      name: pagerduty
+      key: routing-key
+```
+
+The routing key is an **Events API v2** integration key. PagerDuty is the only
+supported kind of target; use a hand-written configuration for anything else.
+
+An SLO takes part when it has `osko.dev/magicAlerting: "true"` and its Datasource has
+the same address and tenant as the owner. It can be in any namespace:
+
+```yaml
+spec:
+  alertPolicies:
+    - kind: AlertPolicy
+      metadata:
+        name: page-the-team
+      spec:
+        conditions:
+          - kind: AlertCondition
+            metadata:
+              name: page
+            spec:
+              severity: page
+        notificationTargets:
+          - targetRef: team-pager
+```
+
+- `severity` is `page` (the two fast tiers), `ticket` (the two slow ones) or a
+  severity label such as `P1`. A policy without conditions covers every severity.
+- Only the severity of a condition is used. Its `op`, `threshold` and windows do not
+  change the generated alerts, and neither do the policy's `alertWhen...` fields.
+- `alertPolicyRef`, `conditionRef`, `targetRef` and Secrets are looked up in the
+  namespace of the SLO.
+- An SLO without a matching policy uses the default targets.
+
+OSKO also generates the inhibition rules described under
+[escalation](#escalation-one-problem-one-page).
+
+### Checking the result
+
+The `AlertmanagerManaged` condition of the Datasource says what happened:
+
+| Reason | Meaning |
 | --- | --- |
-| `AlertManagerConfig` | `my-slo-alerting` |
-| Secret it expects | `my-slo-alerting-config` |
+| `Pushed` | The configuration is in Mimir. |
+| `Incomplete` | It is in Mimir, but the listed SLOs have a broken reference, so their alerts may go to the default targets. |
+| `NoDefaultTarget` | Nothing was written, because no default target works. |
+| `AlreadyManaged` | Another Datasource owns this tenant. |
+| `PushFailed` | Mimir could not be reached or rejected the configuration. OSKO retries. |
+| `Unsupported` | The Datasource type has no Alertmanager configuration API. |
 
-The Secret must contain a single key, **`alertmanager.yaml`**, holding a
-complete Alertmanager configuration.
+Setting `managed: false` leaves the last configuration in Mimir, so that alerts keep
+being delivered. Deleting the owning Datasource deletes the configuration, unless
+another Datasource takes over.
+
+## Writing the configuration yourself
+
+Create one `AlertManagerConfig` per tenant. It points at a Secret in its own
+namespace whose `alertmanager.yaml` key holds a complete configuration, and its
+`osko.dev/datasourceRef` annotation names the Datasource:
 
 ```bash
-kubectl create secret generic my-slo-alerting-config \
+kubectl create secret generic alertmanager-routing \
   --from-file=alertmanager.yaml=./alertmanager.yaml
 ```
 
-Both live in the SLO's namespace. A `spec.secretRef.namespace` that names any
-other namespace is rejected with `Ready=False`: OSKO can read Secrets
-cluster-wide, so following it would expose Secrets the author cannot read.
+```yaml
+apiVersion: osko.dev/v1alpha1
+kind: AlertManagerConfig
+metadata:
+  name: routing
+  annotations:
+    osko.dev/datasourceRef: mimir
+spec:
+  secretRef:
+    name: alertmanager-routing
+```
 
-## One configuration per tenant, not per SLO
+A `spec.secretRef.namespace` that names any other namespace is rejected with
+`Ready=False`: OSKO can read Secrets cluster-wide, so following it would expose
+Secrets the author cannot read.
 
-This is the part that surprises people.
+A second `AlertManagerConfig` for the same tenant is not pushed and stays
+`Ready=False`. So does every one in a tenant that a Datasource manages.
 
-OSKO pushes through Mimir's `POST /api/v1/alerts`, which **replaces the entire
-tenant's** Alertmanager configuration. It is not merged, and it is not scoped to
-the SLO that triggered it.
+## Upgrading from 0.0.24 or older
 
-So if five SLOs in one tenant each have an `AlertManagerConfig`, all five push to
-the same place and the last writer wins. If their Secrets differ, the tenant's
-routing flips every time any one of them reconciles.
-
-Two ways to live with this:
-
-1. **Give every Secret in a tenant identical contents.** Whichever SLO reconciles
-   last pushes the same bytes, so the result is stable. Route per SLO inside that
-   one configuration using the labels OSKO puts on the alerts — `slo_name`,
-   `service`, `team`, `severity`.
-2. **Enable magic alerting on exactly one SLO per tenant** and treat its Secret as
-   the tenant's routing configuration.
-
-The first is usually what you want, and it is what the example below does.
+OSKO used to create an `AlertManagerConfig` named `<slo>-alerting` for each SLO with
+magic alerting. It now deletes those objects and **leaves the configuration they
+pushed in Mimir**, so alerts keep being delivered. The `<slo>-alerting-config` Secrets
+are yours and stay, but nothing reads them any more. To manage the configuration
+again, choose one of the two ways above.
 
 ## Labels available for routing
 
@@ -59,6 +142,7 @@ Every burn-rate alert OSKO generates carries:
 | Label | Example | Notes |
 | --- | --- | --- |
 | `slo_name` | `mimir-api-latency` | |
+| `slo_namespace` | `monitoring` | the namespace of the SLO |
 | `sli_name` | `mimir-api-latency-5ms` | |
 | `service` | `mimir-api` | from `spec.service` |
 | `severity` | `P1` | mapped from the SRE tier via the alerting tool |
@@ -98,7 +182,7 @@ inhibit_rules:
 `equal: ['slo_name']` is what keeps this safe. A P1 on one SLO must never silence
 a P4 on a different one.
 
-Both shipped configurations already include these rules.
+The configuration OSKO generates and the shipped examples already include these rules.
 
 ### What escalation looks like
 
@@ -139,7 +223,7 @@ per receiver.
 
 `devel/mimir/alertmanager-default-config.yaml` ships a working configuration that
 routes each severity to [ntfy.sh](https://ntfy.sh) with a distinct priority. Copy
-it, replace `NTFY_TOPIC`, and load it into a Secret.
+it, replace `NTFY_TOPIC`, and load it into the Secret of your `AlertManagerConfig`.
 
 > An ntfy topic is effectively a password. Anyone who knows it can read your
 > alerts and publish to them. Pick something unguessable and do not commit it.
@@ -149,11 +233,8 @@ sed 's/NTFY_TOPIC/your-unguessable-topic/' \
   <(kubectl get cm mimir-alertmanager-config -o jsonpath='{.data.alertmanager-fallback-config\.yaml}') \
   > /tmp/alertmanager.yaml
 
-for slo in $(kubectl get slo -o name | cut -d/ -f2); do
-  kubectl create secret generic "${slo}-alerting-config" \
-    --from-file=alertmanager.yaml=/tmp/alertmanager.yaml \
-    --dry-run=client -o yaml | kubectl apply -f -
-done
+kubectl create secret generic alertmanager-routing \
+  --from-file=alertmanager.yaml=/tmp/alertmanager.yaml
 ```
 
 ### Why the message needs templating on ntfy's side
@@ -184,7 +265,7 @@ ntfy also ships a built-in template that needs no configuration —
 point, but it renders `Instance: <no value>` for OSKO alerts, which carry no
 `instance` label, and it has no access to the SLO-specific labels above.
 
-## Example: routing to PagerDuty
+## Example: routing to PagerDuty by hand
 
 Select the tool on the SLO, which changes the `severity` label OSKO stamps on the
 generated alerts:
@@ -286,12 +367,10 @@ Note that `kubectl get alertmanagerconfig` is ambiguous when prometheus-operator
 is installed — it resolves to `alertmanagerconfigs.monitoring.coreos.com`. Always
 spell out `alertmanagerconfigs.osko.dev`.
 
-**Deleting an `AlertManagerConfig` in a shared tenant.** The tenant's
-configuration is only deleted together with the last `AlertManagerConfig` that
-pushed to it. Until then the remaining ones push again, so the tenant ends up
-with a surviving configuration. If the Datasource is already gone, OSKO cannot
-tell which tenant to clean and leaves the configuration in Mimir, with an
-`AlertmanagerConfigNotDeleted` event.
+**Deleting an `AlertManagerConfig`.** This deletes the tenant's configuration if that
+object wrote it, and the next `AlertManagerConfig` of the tenant takes over. If the
+Datasource is already gone, OSKO cannot tell which tenant to clean and leaves the
+configuration in Mimir, with an `AlertmanagerConfigNotDeleted` event.
 
 **`Ready=True` but nothing arrives.** The config reached Mimir but the ruler
 cannot reach Alertmanager. Check the ruler's own metrics:

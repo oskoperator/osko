@@ -25,7 +25,6 @@ When an SLO is created, it **owns** these resources via `OwnerReferences`:
 | `SLI` | When using `spec.indicator` (inline SLI) | SLO-specific service level indicator |
 | `PrometheusRule` | Always created | SLO monitoring rules |
 | `MimirRule` | Always created | Mimir-specific rules |
-| `AlertManagerConfig` | When `osko.dev/magicAlerting: "true"` | SLO-specific alert routing |
 
 ### Referenced Resources (Preserved)
 
@@ -52,16 +51,11 @@ flowchart TD
     A --> E[Create & Own PrometheusRule]
     A --> F[Create & Own MimirRule]
 
-    A --> G{Has magicAlerting?}
-    G -->|Yes| H[Create & Own AlertManagerConfig]
-    G -->|No| I[Skip AlertManagerConfig]
-
     A --> J[Add SLO Finalizer]
 
     style C fill:#ffa726
     style E fill:#ffa726
     style F fill:#ffa726
-    style H fill:#ffa726
     style D fill:#4ecdc4
 ```
 
@@ -70,8 +64,8 @@ flowchart TD
 ```mermaid
 flowchart TD
     A[SLO Deleted] --> B[Finalizer Present?]
-    B -->|Yes| C[Delete MimirRule and AlertManagerConfig]
-    C --> W[Wait until their finalizers have cleaned up Mimir]
+    B -->|Yes| C[Delete MimirRule]
+    C --> W[Wait until its finalizer has cleaned up Mimir]
     W --> D[Remove Finalizer]
     D --> E[Kubernetes GC Deletes Owned Resources]
 
@@ -100,8 +94,17 @@ exactly that list, so it needs neither the `PrometheusRule` nor the `Datasource`
 When a `Datasource` changes its address or tenant, or an SLO switches to another
 one, the rules are pushed to the new place first and then removed from the old
 one. If the old address no longer answers, its groups stay in `pushedGroups` and
-the removal is retried every minute. An Alertmanager configuration is pushed to
-the new tenant, but the copy in the old tenant is not removed.
+the removal is retried every minute.
+
+### The Alertmanager configuration
+
+A tenant's Alertmanager configuration belongs to the tenant, not to an SLO. Its one
+writer is the `Datasource` with `spec.alerting.managed: true`, or else a hand-written
+`AlertManagerConfig`. `Datasource.status.alertmanager` records where a managing
+Datasource last wrote it. When that Datasource moves to another tenant, the
+configuration moves along; when it is deleted, so is the configuration, unless another
+writer takes over. Deleting an SLO only removes its routes. See
+[Alertmanager configs](alertmanager-configs.md).
 
 If Mimir is gone for good, release the SLO by removing the finalizer. Any rules
 left in Mimir then have to be deleted by hand:
@@ -127,7 +130,7 @@ The SLO controller now implements:
 1. **Finalizer Management**: Adds `finalizer.slo.osko.dev` to ensure proper cleanup
 2. **Inline SLI Creation**: Creates and owns SLI resources when `spec.indicator` is used
 3. **Owner Reference Setting**: Properly sets owner references on created resources
-4. **AlertManagerConfig Creation**: Creates alert routing when magic alerting is enabled
+4. **AlertManagerConfig Removal**: Deletes the per-SLO objects that releases up to 0.0.24 created
 
 ```go
 // Example owner reference setting
@@ -208,7 +211,7 @@ spec:
   # ... rest of spec
 ```
 
-**Ownership**: SLO owns PrometheusRule, MimirRule, and AlertManagerConfig.
+**Ownership**: SLO owns PrometheusRule and MimirRule, which now include burn-rate alerts.
 
 ## Best Practices
 
@@ -217,18 +220,17 @@ spec:
 1. **Shared Infrastructure**: Create Datasources separately and reference them
 2. **Reusable SLIs**: Create SLI resources separately if used by multiple SLOs
 3. **SLO-Specific SLIs**: Use inline SLI definitions for SLO-specific metrics
-4. **Alert Management**: Use magic alerting for simple cases, explicit AlertPolicies for complex routing
+4. **Alert Management**: Enable magic alerting for the alerts, and use AlertPolicies to route them
 
 ### Naming Conventions
 
 - Inline SLIs: `{slo-name}-sli` or use `spec.indicator.metadata.name`
-- AlertManagerConfigs: `{slo-name}-alerting`
 - Use consistent labeling: `osko.dev/slo: {slo-name}`
 
 ### Resource Cleanup
 
 1. **Automatic**: Owned resources are automatically deleted via Kubernetes garbage collection
-2. **Manual**: Use finalizers for external system cleanup (Mimir rules, AlertManager configs)
+2. **Manual**: Use finalizers for external system cleanup (Mimir rules, Alertmanager configuration)
 3. **Verification**: Always verify cascading deletion works as expected in non-production environments
 
 ## Migration Guide
@@ -254,7 +256,7 @@ kubectl get mimirrule my-slo -o yaml | grep -A 5 ownerReferences
 
 # Test cascading deletion (in non-production!)
 kubectl delete slo my-slo
-kubectl get prometheusrule,mimirrule,sli,alertmanagerconfig
+kubectl get prometheusrule,mimirrule,sli
 ```
 
 ## Troubleshooting

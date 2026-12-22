@@ -25,6 +25,30 @@ type DatasourceSpec struct {
 	Type string `json:"type,omitempty"`
 
 	ConnectionDetails osko.ConnectionDetails `json:"connectionDetails,omitempty"`
+
+	// Alerting makes this Datasource the owner of its tenant's Alertmanager
+	// configuration. Without an owner OSKO never writes that configuration.
+	Alerting *DatasourceAlerting `json:"alerting,omitempty"`
+}
+
+// DatasourceAlerting configures the Alertmanager configuration of a tenant.
+type DatasourceAlerting struct {
+	// Managed lets OSKO generate the tenant's whole Alertmanager configuration
+	// from the alert policies of its SLOs, replacing whatever the tenant has now.
+	// Only one Datasource per tenant can manage it.
+	Managed bool `json:"managed"`
+
+	// DefaultTargetRefs names the AlertNotificationTargets, in this namespace,
+	// that receive every alert no alert policy routes, including alerts that do
+	// not come from an SLO.
+	// +kubebuilder:validation:MinItems=1
+	DefaultTargetRefs []string `json:"defaultTargetRefs"`
+}
+
+// AlertmanagerLocation is a tenant whose Alertmanager configuration OSKO wrote.
+type AlertmanagerLocation struct {
+	Address      string `json:"address"`
+	TargetTenant string `json:"targetTenant,omitempty"`
 }
 
 // DatasourceStatus defines the observed state of Datasource
@@ -35,6 +59,10 @@ type DatasourceStatus struct {
 	// Ready mirrors the status of the Ready condition so it can be surfaced
 	// as a printer column.
 	Ready string `json:"ready,omitempty"`
+
+	// Alertmanager is where this Datasource last wrote an Alertmanager
+	// configuration, which is what cleanup removes.
+	Alertmanager *AlertmanagerLocation `json:"alertmanager,omitempty"`
 }
 
 //+kubebuilder:object:root=true

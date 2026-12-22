@@ -166,24 +166,28 @@ func TestAlertManagerConfigDeletesOnlyItsOwnTenant(t *testing.T) {
 	assert.Equal(t, []string{"tenant-b"}, mimir.tenantsWithAlertmanager())
 }
 
-func TestAlertManagerConfigKeepsASharedTenant(t *testing.T) {
+func TestAlertManagerConfigHasOneWriterPerTenant(t *testing.T) {
 	mimir := newFakeMimir(t)
 	r, reconcile := newAMCReconciler(t, append(tenantObjects("a", mimir.URL, "shared"), tenantObjects("b", mimir.URL+"/", "shared")...)...)
+	require.NoError(t, reconcile("a"))
 	require.NoError(t, reconcile("b"))
 	require.NoError(t, reconcile("a"))
+	assert.Contains(t, mimir.alertmanager["shared"], "receiver: a")
+	second := &oskov1alpha1.AlertManagerConfig{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: "b", Name: "alerting"}, second))
+	assert.Equal(t, "False", second.Status.Ready)
 
+	require.NoError(t, r.Delete(context.Background(), second))
+	require.NoError(t, reconcile("b"))
+	assert.Contains(t, mimir.alertmanager["shared"], "receiver: a", "an object that is not the writer must not delete anything")
+
+	require.NoError(t, r.Create(context.Background(), tenantAMC("b", "")))
 	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
 	require.NoError(t, reconcile("a"))
-	require.Equal(t, []string{"shared"}, mimir.tenantsWithAlertmanager())
-
 	survivors := r.findSurvivors(context.Background(), tenantAMC("a", ""))
 	require.Len(t, survivors, 1)
 	require.NoError(t, reconcile(survivors[0].Namespace))
 	assert.Contains(t, mimir.alertmanager["shared"], "receiver: b")
-
-	require.NoError(t, r.Delete(context.Background(), tenantAMC("b", "")))
-	require.NoError(t, reconcile("b"))
-	assert.Empty(t, mimir.tenantsWithAlertmanager())
 }
 
 func TestAlertManagerConfigThatNeverPushedDeletesNothing(t *testing.T) {

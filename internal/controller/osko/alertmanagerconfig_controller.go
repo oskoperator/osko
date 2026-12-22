@@ -3,7 +3,6 @@ package osko
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/oskoperator/osko/internal/errors"
@@ -46,6 +45,10 @@ const (
 	// legacyAlertmanagerConfigFinalizer was set by releases up to 0.0.22 on every
 	// object, pushed or not, so it says nothing about the tenant.
 	legacyAlertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/finalizer"
+
+	// RetiredAnnotation marks an object that is about to be deleted without
+	// touching the configuration it once pushed.
+	RetiredAnnotation = "osko.dev/retired"
 )
 
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -86,6 +89,10 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 	}
 
+	if amc.Annotations[RetiredAnnotation] == "true" {
+		return ctrl.Result{}, nil
+	}
+
 	if !amc.GetDeletionTimestamp().IsZero() {
 		return r.reconcileDelete(ctx, amc)
 	}
@@ -105,6 +112,15 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 		log.Error(err, "errGetDS")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+
+	owner, err := tenantOwner(ctx, r.Client, &ds.Spec.ConnectionDetails)
+	if err != nil {
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+	if owner != nil {
+		return ctrl.Result{}, r.standDown(ctx, amc, fmt.Sprintf(
+			"the tenant's Alertmanager configuration is managed by Datasource %s/%s", owner.Namespace, owner.Name))
 	}
 
 	// OSKO can read Secrets cluster-wide and sends this one to an address the
@@ -142,6 +158,17 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 		r.Recorder.Event(amc, "Warning", "KeyNotFound", "alertmanager.yaml key not found in secret")
 		return ctrl.Result{}, nil
+	}
+
+	writers, err := r.inTenant(ctx, amc, &ds.Spec.ConnectionDetails, true)
+	if err != nil {
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+	for i := range writers {
+		if !controllerutil.ContainsFinalizer(amc, alertmanagerConfigFinalizer) || olderThan(&writers[i], amc) {
+			return ctrl.Result{}, r.standDown(ctx, amc, fmt.Sprintf(
+				"AlertManagerConfig %s/%s already writes this tenant's configuration", writers[i].Namespace, writers[i].Name))
+		}
 	}
 
 	mClient := helpers.MimirClientConfig{
@@ -212,25 +239,8 @@ func (r *AlertManagerConfigReconciler) findObjectsForSecret() func(ctx context.C
 	}
 }
 
-func (r *AlertManagerConfigReconciler) findObjectsForDatasource(ctx context.Context, ds client.Object) []reconcile.Request {
-	amcList := &oskov1alpha1.AlertManagerConfigList{}
-	if err := r.List(ctx, amcList, client.InNamespace(ds.GetNamespace())); err != nil {
-		ctrllog.FromContext(ctx).Error(err, errGetAMC)
-		return nil
-	}
-
-	var requests []reconcile.Request
-	for i := range amcList.Items {
-		if amcList.Items[i].Annotations["osko.dev/datasourceRef"] == ds.GetName() {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&amcList.Items[i])})
-		}
-	}
-	return requests
-}
-
-// reconcileDelete removes the tenant's Alertmanager configuration, unless another
-// AlertManagerConfig still relies on it: Mimir holds one configuration per
-// tenant, so deleting it for one SLO would silence every other SLO there.
+// reconcileDelete removes the tenant's Alertmanager configuration, unless it has
+// another writer by now.
 func (r *AlertManagerConfigReconciler) reconcileDelete(ctx context.Context, amc *oskov1alpha1.AlertManagerConfig) (ctrl.Result, error) {
 	log := ctrllog.FromContext(ctx)
 
@@ -247,12 +257,16 @@ func (r *AlertManagerConfigReconciler) reconcileDelete(ctx context.Context, amc 
 	case err != nil:
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	default:
-		sharing, err := r.sharingTenant(ctx, amc, target)
+		owner, err := tenantOwner(ctx, r.Client, target)
 		if err != nil {
 			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 		}
-		if len(sharing) > 0 {
-			log.Info("Tenant is shared, keeping its Alertmanager configuration", "sharedWith", len(sharing))
+		writers, err := r.inTenant(ctx, amc, target, true)
+		if err != nil {
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+		if owner != nil || len(writers) > 0 {
+			log.Info("The tenant's Alertmanager configuration has another writer, leaving it in place")
 			break
 		}
 		if err := deleteAlertmanagerConfigAPI(ctx, target); err != nil {
@@ -279,24 +293,36 @@ func (r *AlertManagerConfigReconciler) connectionDetails(ctx context.Context, am
 	return &ds.Spec.ConnectionDetails, nil
 }
 
-// sharingTenant returns the other live AlertManagerConfigs that have pushed to
-// the same tenant as target.
-func (r *AlertManagerConfigReconciler) sharingTenant(
+// standDown leaves a tenant's configuration to another writer.
+func (r *AlertManagerConfigReconciler) standDown(ctx context.Context, amc *oskov1alpha1.AlertManagerConfig, message string) error {
+	if controllerutil.RemoveFinalizer(amc, alertmanagerConfigFinalizer) {
+		if err := r.Update(ctx, amc); err != nil {
+			return errors.Transient(err, 5*time.Second)
+		}
+	}
+	r.Recorder.Event(amc, "Warning", "NotTheTenantsWriter", message)
+	return utils.UpdateStatus(ctx, amc, r.Client, "Ready", metav1.ConditionFalse, message)
+}
+
+// inTenant returns the other live AlertManagerConfigs of a tenant, optionally
+// only those that have written its configuration.
+func (r *AlertManagerConfigReconciler) inTenant(
 	ctx context.Context,
 	amc *oskov1alpha1.AlertManagerConfig,
 	target *oskov1alpha1.ConnectionDetails,
-) ([]reconcile.Request, error) {
+	onlyWriters bool,
+) ([]oskov1alpha1.AlertManagerConfig, error) {
 	amcList := &oskov1alpha1.AlertManagerConfigList{}
 	if err := r.List(ctx, amcList); err != nil {
 		return nil, err
 	}
 
-	var sharing []reconcile.Request
+	var others []oskov1alpha1.AlertManagerConfig
 	for i := range amcList.Items {
 		other := &amcList.Items[i]
 		if client.ObjectKeyFromObject(other) == client.ObjectKeyFromObject(amc) ||
 			!other.GetDeletionTimestamp().IsZero() ||
-			!controllerutil.ContainsFinalizer(other, alertmanagerConfigFinalizer) {
+			(onlyWriters && !controllerutil.ContainsFinalizer(other, alertmanagerConfigFinalizer)) {
 			continue
 		}
 		details, err := r.connectionDetails(ctx, other)
@@ -306,33 +332,49 @@ func (r *AlertManagerConfigReconciler) sharingTenant(
 		if err != nil {
 			return nil, err
 		}
-		if details.TargetTenant == target.TargetTenant &&
-			strings.TrimRight(details.Address, "/") == strings.TrimRight(target.Address, "/") {
-			sharing = append(sharing, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
+		if sameTenant(details, target) {
+			others = append(others, *other)
 		}
 	}
-	return sharing, nil
+	return others, nil
 }
 
-// findSurvivors makes the remaining AlertManagerConfigs of a tenant push again
-// once one is gone, because the deleted one may have been the last writer.
+// findSurvivors wakes the remaining AlertManagerConfigs of a tenant once one is
+// gone, so that the next one can take over.
 func (r *AlertManagerConfigReconciler) findSurvivors(ctx context.Context, obj client.Object) []reconcile.Request {
 	amc, ok := obj.(*oskov1alpha1.AlertManagerConfig)
 	if !ok {
 		return nil
 	}
-	log := ctrllog.FromContext(ctx)
 	target, err := r.connectionDetails(ctx, amc)
 	if err != nil {
-		log.V(1).Info("Cannot resolve the tenant of a deleted AlertManagerConfig", "error", err.Error())
+		ctrllog.FromContext(ctx).V(1).Info("Cannot resolve the tenant of a deleted AlertManagerConfig", "error", err.Error())
 		return nil
 	}
-	survivors, err := r.sharingTenant(ctx, amc, target)
+	return r.requestsInTenant(ctx, amc, target)
+}
+
+// findObjectsForDatasource also wakes AlertManagerConfigs that use another
+// Datasource of the same tenant, because this one may have become its owner.
+func (r *AlertManagerConfigReconciler) findObjectsForDatasource(ctx context.Context, obj client.Object) []reconcile.Request {
+	ds, ok := obj.(*openslov1.Datasource)
+	if !ok {
+		return nil
+	}
+	return r.requestsInTenant(ctx, &oskov1alpha1.AlertManagerConfig{}, &ds.Spec.ConnectionDetails)
+}
+
+func (r *AlertManagerConfigReconciler) requestsInTenant(ctx context.Context, except *oskov1alpha1.AlertManagerConfig, target *oskov1alpha1.ConnectionDetails) []reconcile.Request {
+	others, err := r.inTenant(ctx, except, target, false)
 	if err != nil {
-		log.Error(err, errGetAMC)
+		ctrllog.FromContext(ctx).Error(err, errGetAMC)
 		return nil
 	}
-	return survivors
+	requests := make([]reconcile.Request, 0, len(others))
+	for i := range others {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&others[i])})
+	}
+	return requests
 }
 
 func deleteAlertmanagerConfigAPI(ctx context.Context, target *oskov1alpha1.ConnectionDetails) error {

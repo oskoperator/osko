@@ -39,6 +39,7 @@ type fakeMimir struct {
 	mu           sync.Mutex
 	groups       map[string]bool
 	intervals    map[string]string
+	posts        []string
 	alertmanager map[string]string
 	reject       func(method, target string) bool
 }
@@ -66,6 +67,7 @@ func (m *fakeMimir) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		target = group.Name
 		m.intervals[target] = group.Interval
+		m.posts = append(m.posts, target)
 	}
 	if m.reject != nil && m.reject(r.Method, target) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -280,4 +282,52 @@ func TestMimirRulePushesTheGroupInterval(t *testing.T) {
 	require.NoError(t, h.reconcile("a"))
 
 	assert.Equal(t, map[string]string{"a_x_recording": "", "a_x_recording_long": "4m"}, mimir.intervals)
+}
+
+func TestMimirRulePushesOnlyWhatChanged(t *testing.T) {
+	ctx := context.Background()
+	mimir := newFakeMimir(t)
+	h := newMimirRuleHarness(t, promRule("a", "x", "x_recording", "x_alert"), mimirRule("a", "x", mimir.URL))
+	pushes := func() []string {
+		t.Helper()
+		mimir.posts = nil
+		require.NoError(t, h.reconcile("a"))
+		return mimir.posts
+	}
+
+	assert.Equal(t, []string{"a_x_recording", "a_x_alert"}, pushes(), "everything is pushed once")
+	assert.Empty(t, pushes(), "unchanged groups are left alone")
+
+	rule := &monitoringv1.PrometheusRule{}
+	require.NoError(t, h.Get(ctx, client.ObjectKey{Namespace: "a", Name: "x"}, rule))
+	rule.Spec.Groups[1].Rules[0].Expr = intstr.FromString("vector(2)")
+	require.NoError(t, h.Update(ctx, rule))
+	assert.Equal(t, []string{"a_x_alert"}, pushes(), "only the changed group is pushed")
+
+	h.r.RequeueAfterPeriod = 0
+	assert.Equal(t, []string{"a_x_recording", "a_x_alert"}, pushes(), "everything is rewritten once the period is over")
+}
+
+func TestMimirRuleRetriesAFailedPush(t *testing.T) {
+	mimir := newFakeMimir(t)
+	h := newMimirRuleHarness(t, promRule("a", "x", "x_recording"), mimirRule("a", "x", mimir.URL))
+	mimir.reject = func(method, _ string) bool { return method == http.MethodPost }
+	require.Error(t, h.reconcile("a"))
+
+	mimir.reject = nil
+	require.NoError(t, h.reconcile("a"))
+	assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
+}
+
+func TestMimirRuleIsPushedAgainAfterRecreation(t *testing.T) {
+	mimir := newFakeMimir(t)
+	h := newMimirRuleHarness(t, promRule("a", "x", "x_recording"), mimirRule("a", "x", mimir.URL))
+	require.NoError(t, h.reconcile("a"))
+	h.delete("a")
+	require.NoError(t, h.reconcile("a"))
+	require.Empty(t, mimir.held())
+
+	require.NoError(t, h.Create(context.Background(), mimirRule("a", "x", mimir.URL)))
+	require.NoError(t, h.reconcile("a"))
+	assert.Equal(t, []string{"t1/a_x_recording"}, mimir.held())
 }

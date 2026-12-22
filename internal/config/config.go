@@ -10,7 +10,7 @@ func NewConfig() {
 	alertingTool := GetEnv("OSKO_ALERTING_TOOL", "opsgenie")
 
 	Cfg = Config{
-		MimirRuleRequeuePeriod: GetEnvAsDuration("MIMIR_RULE_REQUEUE_PERIOD", 60*time.Second),
+		MimirRuleRequeuePeriod: GetEnvAsDuration("MIMIR_RULE_REQUEUE_PERIOD", 10*time.Minute),
 		AlertingBurnRates: AlertingBurnRates{
 			PageCriticalBurnRate: GetEnvAsFloat64("ABR_PAGE_CRITICAL_BURN_RATE", 14.4),
 			PageHighBurnRate:     GetEnvAsFloat64("ABR_PAGE_HIGH_BURN_RATE", 6),

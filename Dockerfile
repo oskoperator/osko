@@ -2,7 +2,7 @@
 ARG BIN_SOURCE=build
 
 # Build the manager binary (skipped by BuildKit when BIN_SOURCE=pre)
-FROM golang:1.23 AS go-builder
+FROM golang:1.27 AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 

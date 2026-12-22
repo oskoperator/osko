@@ -61,15 +61,24 @@ a `MagicAlertingUnsupported` warning event and the SLO remains Ready, because th
 burn-rate alerting rules are generated regardless. Only the Alertmanager routing
 configuration is skipped.
 
-The `AlertManagerConfig` this creates holds no configuration itself — it points at a
-Secret named `<slo>-alerting-config` that you supply, and stays `Ready=False` until that
-Secret exists. Note also that each push replaces the **whole tenant's** Alertmanager
-configuration, not just this SLO's. See [Alertmanager configs](alertmanager-configs.md).
+The annotation alone does not configure any routing. OSKO routes these alerts by the
+SLO's alert policies once an `AlertManagerConfig` manages the tenant's configuration.
+See [Alertmanager configs](alertmanager-configs.md).
+
+### `osko.dev/receiverRef`
+
+Set on an `AlertNotificationTarget`, also an inline one. Names the receiver that
+implements it, as `<AlertmanagerConfig>/<receiver>`, both in the same namespace. See
+[Alertmanager configs](alertmanager-configs.md#sending-an-slos-alerts-somewhere-else).
+
+```yaml
+osko.dev/receiverRef: team/pager
+```
 
 ### `osko.dev/alertingTool`
 
 Chooses the vocabulary of the `severity` label OSKO stamps on the generated burn-rate
-alerts. It changes nothing else — routing remains entirely yours to write.
+alerts. It changes nothing else.
 
 ```yaml
 osko.dev/alertingTool: pagerduty
@@ -90,7 +99,7 @@ overrides it per SLO.
 These are Alertmanager **routing labels**, not the target tool's own severity values.
 `SEV_1` in particular is not a valid PagerDuty severity — PagerDuty accepts only
 `critical`, `error`, `warning` and `info`, so each receiver must state one itself. See
-[routing to PagerDuty](alertmanager-configs.md#example-routing-to-pagerduty).
+[routing to PagerDuty](alertmanager-configs.md#example-routing-to-pagerduty-by-hand).
 
 ## Labels applied by OSKO
 

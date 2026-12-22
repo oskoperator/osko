@@ -31,7 +31,7 @@ func amc(name, namespace, secretName, secretNamespace string) *oskov1alpha1.Aler
 	return &oskov1alpha1.AlertManagerConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: oskov1alpha1.AlertManagerConfigSpec{
-			SecretRef: oskov1alpha1.SecretRef{Name: secretName, Namespace: secretNamespace},
+			SecretRef: &oskov1alpha1.SecretRef{Name: secretName, Namespace: secretNamespace},
 		},
 	}
 }
@@ -41,10 +41,8 @@ func secretNamed(name, namespace string) *corev1.Secret {
 }
 
 // TestFindObjectsForSecret covers the mapping that makes the Secret watch work.
-// The SLO controller names the Secret "<slo>-alerting-config" while the
-// AlertManagerConfig it creates is "<slo>-alerting", so a mapping keyed on the
-// Secret's own name never matches: the AlertManagerConfig stays NotReady until
-// something else happens to trigger a reconcile.
+// The Secret and the AlertManagerConfig can have different names, so a mapping
+// keyed on the Secret's own name would miss it.
 func TestFindObjectsForSecret(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -112,7 +110,7 @@ func TestFindObjectsForSecret(t *testing.T) {
 			}
 			r := &AlertManagerConfigReconciler{Client: builder.Build()}
 
-			got := r.findObjectsForSecret()(context.Background(), tt.secret)
+			got := r.requests(usesSecret)(context.Background(), tt.secret)
 
 			names := make([]string, 0, len(got))
 			for _, req := range got {
@@ -166,24 +164,28 @@ func TestAlertManagerConfigDeletesOnlyItsOwnTenant(t *testing.T) {
 	assert.Equal(t, []string{"tenant-b"}, mimir.tenantsWithAlertmanager())
 }
 
-func TestAlertManagerConfigKeepsASharedTenant(t *testing.T) {
+func TestAlertManagerConfigHasOneWriterPerTenant(t *testing.T) {
 	mimir := newFakeMimir(t)
 	r, reconcile := newAMCReconciler(t, append(tenantObjects("a", mimir.URL, "shared"), tenantObjects("b", mimir.URL+"/", "shared")...)...)
+	require.NoError(t, reconcile("a"))
 	require.NoError(t, reconcile("b"))
 	require.NoError(t, reconcile("a"))
+	assert.Contains(t, mimir.alertmanager["shared"], "receiver: a")
+	second := &oskov1alpha1.AlertManagerConfig{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: "b", Name: "alerting"}, second))
+	assert.Equal(t, "False", second.Status.Ready)
 
+	require.NoError(t, r.Delete(context.Background(), second))
+	require.NoError(t, reconcile("b"))
+	assert.Contains(t, mimir.alertmanager["shared"], "receiver: a", "an object that is not the writer must not delete anything")
+
+	require.NoError(t, r.Create(context.Background(), tenantAMC("b", "")))
 	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
 	require.NoError(t, reconcile("a"))
-	require.Equal(t, []string{"shared"}, mimir.tenantsWithAlertmanager())
-
-	survivors := r.findSurvivors(context.Background(), tenantAMC("a", ""))
+	survivors := r.requests(otherThan)(context.Background(), tenantAMC("a", ""))
 	require.Len(t, survivors, 1)
 	require.NoError(t, reconcile(survivors[0].Namespace))
 	assert.Contains(t, mimir.alertmanager["shared"], "receiver: b")
-
-	require.NoError(t, r.Delete(context.Background(), tenantAMC("b", "")))
-	require.NoError(t, reconcile("b"))
-	assert.Empty(t, mimir.tenantsWithAlertmanager())
 }
 
 func TestAlertManagerConfigThatNeverPushedDeletesNothing(t *testing.T) {

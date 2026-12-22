@@ -16,7 +16,7 @@ import (
 	"github.com/oskoperator/osko/internal/config"
 )
 
-func TestOwnedObjectsFollowTheDatasource(t *testing.T) {
+func TestMimirRuleFollowsTheDatasource(t *testing.T) {
 	config.NewConfig()
 	ctx := context.Background()
 	slo := gatingSLO("mimir", true)
@@ -27,33 +27,31 @@ func TestOwnedObjectsFollowTheDatasource(t *testing.T) {
 	s := gatingTestScheme(t)
 	c := gatingClient(s, slo, gatingDatasource("mimir"), other)
 	r := &SLOReconciler{Client: c, Scheme: s, Recorder: record.NewFakeRecorder(50)}
-	reconcile := func() (*oskov1alpha1.MimirRule, *oskov1alpha1.AlertManagerConfig) {
+	reconcile := func() *oskov1alpha1.MimirRule {
 		t.Helper()
 		for range 4 {
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(slo)})
 			require.NoError(t, err)
 		}
-		rule, amc := &oskov1alpha1.MimirRule{}, &oskov1alpha1.AlertManagerConfig{}
+		rule := &oskov1alpha1.MimirRule{}
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(slo), rule))
-		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-slo-alerting"}, amc))
-		return rule, amc
+		return rule
 	}
-	rule, _ := reconcile()
+	rule := reconcile()
 	require.Equal(t, "test-tenant", rule.Spec.ConnectionDetails.TargetTenant)
 
 	ds := gatingDatasource("mimir")
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ds), ds))
 	ds.Spec.ConnectionDetails.TargetTenant = "edited-tenant"
 	require.NoError(t, c.Update(ctx, ds))
-	rule, _ = reconcile()
+	rule = reconcile()
 	assert.Equal(t, "edited-tenant", rule.Spec.ConnectionDetails.TargetTenant)
 
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(slo), slo))
 	slo.Annotations[datasourceRefAnnotation] = "other-ds"
 	require.NoError(t, c.Update(ctx, slo))
-	rule, amc := reconcile()
+	rule = reconcile()
 	assert.Equal(t, "other-tenant", rule.Spec.ConnectionDetails.TargetTenant)
-	assert.Equal(t, "other-ds", amc.Annotations[datasourceRefAnnotation])
 }
 
 func TestSLOsAreFoundByTheirReferences(t *testing.T) {

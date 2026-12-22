@@ -178,7 +178,12 @@ func (mrs *MonitoringRuleSet) createUserDefinedRuleLabels() map[string]string {
 // recording rules collapse to a single series, which is what makes stamping
 // the rule labels safe.
 func (mrs *MonitoringRuleSet) groupByLabels() []string {
-	raw := mrs.Slo.ObjectMeta.Annotations[annotationGroupBy]
+	return GroupByLabels(mrs.Slo)
+}
+
+// GroupByLabels returns the labels that split an SLO into separate series.
+func GroupByLabels(slo *openslov1.SLO) []string {
+	raw := slo.Annotations[annotationGroupBy]
 	if raw == "" {
 		return nil
 	}
@@ -221,7 +226,8 @@ func (mrs *MonitoringRuleSet) ruleLabels(w string) map[string]string {
 // recording rules already carry, so a receiver can attribute the page.
 //
 // window is dropped because an alert spans two windows, which short_window and
-// long_window describe. The five alert-specific keys are applied last so an
+// long_window describe. slo_namespace exists because osko.dev/groupBy can take
+// over the namespace label. The six alert-specific keys are applied last so an
 // osko.dev/groupBy naming one of them cannot drop it: routing and inhibit_rules
 // key on slo_name.
 func (mrs *MonitoringRuleSet) alertLabels(severity, shortWindow, longWindow string) map[string]string {
@@ -229,11 +235,12 @@ func (mrs *MonitoringRuleSet) alertLabels(severity, shortWindow, longWindow stri
 	delete(labels, "window")
 
 	return mergeLabels(labels, map[string]string{
-		"severity":     severity,
-		"slo_name":     mrs.Slo.Name,
-		"sli_name":     mrs.Sli.Name,
-		"short_window": shortWindow,
-		"long_window":  longWindow,
+		"severity":      severity,
+		"slo_name":      mrs.Slo.Name,
+		"slo_namespace": mrs.Slo.Namespace,
+		"sli_name":      mrs.Sli.Name,
+		"short_window":  shortWindow,
+		"long_window":   longWindow,
 	})
 }
 
@@ -646,6 +653,15 @@ func isValidRule(rule monitoringv1.Rule) bool {
 	return rule.Record != "" && rule.Expr.String() != ""
 }
 
+// AlertSeverities returns the severity label an SLO's alerts carry for each tier.
+func AlertSeverities(slo *openslov1.SLO) config.AlertToolSeverityMap {
+	alertingTool := slo.Annotations[annotationAlertingTool]
+	if alertingTool == "" {
+		alertingTool = config.Cfg.AlertingTool
+	}
+	return config.AlertSeveritiesByTool(alertingTool)
+}
+
 func (mrs *MonitoringRuleSet) createMultiBurnRateAlert(
 	brw *burnRateWindows,
 	tier alertTier,
@@ -677,13 +693,7 @@ func (mrs *MonitoringRuleSet) createMultiBurnRateAlert(
 		longWindow.Record, longLabels, threshold,
 	)
 
-	alertingTool := mrs.Slo.ObjectMeta.Annotations[annotationAlertingTool]
-	if alertingTool == "" {
-		alertingTool = config.Cfg.AlertingTool
-	}
-
-	severities := config.AlertSeveritiesByTool(alertingTool)
-	toolSeverity := severities.GetSeverity(tier.severity)
+	toolSeverity := AlertSeverities(mrs.Slo).GetSeverity(tier.severity)
 
 	log.V(1).Info("Alerting rule", "sreSeverity", tier.severity, "toolSeverity", toolSeverity)
 

@@ -12,8 +12,31 @@ type SecretRef struct {
 }
 
 // AlertManagerConfigSpec defines the desired state of AlertManagerConfig
+//
+// An AlertManagerConfig is the single writer of the Alertmanager configuration of
+// one tenant, the one its osko.dev/datasourceRef annotation leads to.
+// +kubebuilder:validation:XValidation:rule="has(self.secretRef) != has(self.alertmanagerConfigRef)",message="set exactly one of secretRef and alertmanagerConfigRef"
 type AlertManagerConfigSpec struct {
-	SecretRef SecretRef `json:"secretRef,omitempty"`
+	// SecretRef names a Secret whose alertmanager.yaml key holds the complete
+	// configuration. OSKO pushes it unchanged.
+	SecretRef *SecretRef `json:"secretRef,omitempty"`
+
+	// AlertmanagerConfigRef names a Prometheus Operator AlertmanagerConfig in this
+	// namespace. OSKO generates the configuration from it and from the alert
+	// policies of the tenant's SLOs. Its route applies to every alert of the tenant.
+	AlertmanagerConfigRef *AlertmanagerConfigRef `json:"alertmanagerConfigRef,omitempty"`
+}
+
+// AlertmanagerConfigRef names an AlertmanagerConfig of monitoring.coreos.com.
+type AlertmanagerConfigRef struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// AlertmanagerLocation is a tenant whose Alertmanager configuration OSKO wrote.
+type AlertmanagerLocation struct {
+	Address      string `json:"address"`
+	TargetTenant string `json:"targetTenant,omitempty"`
 }
 
 // AlertManagerConfigStatus defines the observed state of AlertManagerConfig
@@ -21,6 +44,10 @@ type AlertManagerConfigStatus struct {
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	LastEvaluationTime metav1.Time        `json:"lastEvaluationTime,omitempty"`
 	Ready              string             `json:"ready,omitempty"`
+
+	// PushedTo is where this object last wrote a configuration, which is what
+	// cleanup removes.
+	PushedTo *AlertmanagerLocation `json:"pushedTo,omitempty"`
 }
 
 // +kubebuilder:object:root=true

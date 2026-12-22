@@ -52,8 +52,8 @@ kubectl apply -f examples/thanos/
 
 ## Magic alerting
 
-`osko.dev/magicAlerting: "true"` is set on every SLO here. On a Thanos backend this does **not**
-create an `AlertManagerConfig` — Thanos has no Alertmanager configuration API — and OSKO emits a
+`osko.dev/magicAlerting: "true"` is set on every SLO here. On a Thanos backend OSKO
+cannot route the alerts — Thanos has no Alertmanager configuration API — and it emits a
 `MagicAlertingUnsupported` warning event per SLO per reconcile. Those warnings are expected.
 
 The annotation is still worth setting: it adds an `<slo>_alert` group next to the recording

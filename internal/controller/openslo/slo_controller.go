@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
 	oskov1alpha1 "github.com/oskoperator/osko/api/osko/v1alpha1"
 	"github.com/oskoperator/osko/internal/backend"
+	"github.com/oskoperator/osko/internal/controller/osko"
 	"github.com/oskoperator/osko/internal/errors"
 	"github.com/oskoperator/osko/internal/helpers"
 	"github.com/oskoperator/osko/internal/utils"
@@ -306,72 +309,14 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	// Create AlertManagerConfig if magic alerting is enabled and the backend
-	// exposes an Alertmanager configuration API to write it to.
-	if slo.ObjectMeta.Annotations["osko.dev/magicAlerting"] == "true" {
-		if !backendType.SupportsMagicAlerting() {
-			log.V(1).Info("magicAlerting is not supported for this datasource type",
-				"type", ds.Spec.Type)
-			if r.Recorder != nil {
-				r.Recorder.Event(slo, "Warning", "MagicAlertingUnsupported", fmt.Sprintf(
-					"magicAlerting is not supported for %q datasources; route the generated burn-rate alerts at your ruler instead, see docs/labels-and-annotations.md",
-					ds.Spec.Type))
-			}
-			if err := r.deleteUnjustifiedResource(ctx, slo, &oskov1alpha1.AlertManagerConfig{}, types.NamespacedName{
-				Name:      fmt.Sprintf("%s-alerting", slo.Name),
-				Namespace: slo.Namespace,
-			}, "AlertManagerConfigDeleted", fmt.Sprintf(
-				"deleted AlertManagerConfig because %q datasources have no Alertmanager configuration API", ds.Spec.Type),
-			); err != nil {
-				log.Error(err, "Failed to delete AlertManagerConfig the backend no longer justifies")
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			}
-		} else {
-			alertManagerConfig := &oskov1alpha1.AlertManagerConfig{}
-			err = r.Get(ctx, types.NamespacedName{
-				Name:      fmt.Sprintf("%s-alerting", slo.Name),
-				Namespace: slo.Namespace,
-			}, alertManagerConfig)
-
-			if apierrors.IsNotFound(err) {
-				log.V(1).Info("AlertManagerConfig not found. Creating one for magic alerting.")
-				alertManagerConfig, err = r.createAlertManagerConfig(ctx, slo, ds)
-				if err != nil {
-					log.Error(err, "Failed to create AlertManagerConfig")
-					if err = utils.UpdateStatus(ctx, slo, r.Client, "Ready", metav1.ConditionFalse, "Failed to create AlertManagerConfig"); err != nil {
-						log.Error(err, "Failed to update SLO status")
-						return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-					}
-					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-				}
-
-				if err := r.Create(ctx, alertManagerConfig); err != nil {
-					log.Error(err, "Failed to create AlertManagerConfig")
-					if r.Recorder != nil {
-						r.Recorder.Event(slo, "Warning", "FailedToCreateAlertManagerConfig", "Failed to create AlertManagerConfig")
-					}
-					return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-				}
-
-				log.V(1).Info("AlertManagerConfig created successfully")
-				if r.Recorder != nil {
-					r.Recorder.Event(slo, "Normal", "AlertManagerConfigCreated", "AlertManagerConfig created successfully")
-				}
-			} else if err != nil {
-				log.Error(err, "Failed to get AlertManagerConfig")
-				return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-			} else {
-				log.V(1).Info("AlertManagerConfig found", "Name", alertManagerConfig.Name, "Namespace", alertManagerConfig.Namespace)
-				if ref := slo.Annotations[datasourceRefAnnotation]; isOwnedBySLO(alertManagerConfig, slo) &&
-					alertManagerConfig.Annotations[datasourceRefAnnotation] != ref {
-					metav1.SetMetaDataAnnotation(&alertManagerConfig.ObjectMeta, datasourceRefAnnotation, ref)
-					if err := r.Update(ctx, alertManagerConfig); err != nil {
-						log.Error(err, "Failed to point the AlertManagerConfig at the changed Datasource")
-						return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-					}
-				}
-			}
-		}
+	if slo.Annotations["osko.dev/magicAlerting"] == "true" && !backendType.SupportsMagicAlerting() && r.Recorder != nil {
+		r.Recorder.Event(slo, "Warning", "MagicAlertingUnsupported", fmt.Sprintf(
+			"magicAlerting is not supported for %q datasources; route the generated burn-rate alerts at your ruler instead, see docs/labels-and-annotations.md",
+			ds.Spec.Type))
+	}
+	if err := r.retireAlertManagerConfig(ctx, slo); err != nil {
+		log.Error(err, "Failed to retire the AlertManagerConfig")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
 	if err = utils.UpdateStatus(ctx, slo, r.Client, "Ready", metav1.ConditionTrue, "PrometheusRule created"); err != nil {
@@ -507,8 +452,7 @@ func (r *SLOReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&openslov1.SLO{}).
 		Owns(&monitoringv1.PrometheusRule{}).
 		Owns(&oskov1alpha1.MimirRule{}, builder.MatchEveryOwner).
-		Owns(&openslov1.SLI{}).                                            // Own inline SLIs
-		Owns(&oskov1alpha1.AlertManagerConfig{}, builder.MatchEveryOwner). // Own AlertManagerConfigs
+		Owns(&openslov1.SLI{}). // Own inline SLIs
 		Watches(
 			&openslov1.SLI{},
 			handler.EnqueueRequestsFromMapFunc(SLOsForSLI(r.Client)),
@@ -591,54 +535,41 @@ func (r *SLOReconciler) createOrUpdateInlineSLI(ctx context.Context, slo *opensl
 	return sli, nil
 }
 
-// cleanupSLOResources deletes the owned objects that hold state in Mimir and
-// reports whether any still exists. Their finalizers do the Mimir cleanup, so
-// the SLO stays until its rules have stopped evaluating. The remaining owned
-// objects are left to garbage collection.
+// cleanupSLOResources deletes the MimirRule and reports whether it still exists.
+// Its finalizer does the Mimir cleanup, so the SLO stays until its rules have
+// stopped evaluating. The other owned objects are left to garbage collection.
 func (r *SLOReconciler) cleanupSLOResources(ctx context.Context, slo *openslov1.SLO) (pending bool, err error) {
-	owned := []struct {
-		obj  client.Object
-		name string
-	}{
-		{&oskov1alpha1.MimirRule{}, slo.Name},
-		{&oskov1alpha1.AlertManagerConfig{}, fmt.Sprintf("%s-alerting", slo.Name)},
+	if err := r.retireAlertManagerConfig(ctx, slo); err != nil {
+		return false, err
 	}
-	for _, o := range owned {
-		found, err := r.deleteOwned(ctx, slo, o.obj, types.NamespacedName{Name: o.name, Namespace: slo.Namespace})
-		if err != nil {
-			return false, err
-		}
-		pending = pending || found
-	}
-	return pending, nil
+	return r.deleteOwned(ctx, slo, &oskov1alpha1.MimirRule{}, client.ObjectKeyFromObject(slo))
 }
 
-// createAlertManagerConfig creates an AlertManagerConfig for SLO with magic alerting
-func (r *SLOReconciler) createAlertManagerConfig(ctx context.Context, slo *openslov1.SLO, ds *openslov1.Datasource) (*oskov1alpha1.AlertManagerConfig, error) {
-	alertManagerConfig := &oskov1alpha1.AlertManagerConfig{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-alerting", slo.Name),
-			Namespace: slo.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":       "osko",
-				"app.kubernetes.io/managed-by": "osko-controller",
-				"osko.dev/slo":                 slo.Name,
-			},
-			Annotations: map[string]string{
-				"osko.dev/datasourceRef": slo.ObjectMeta.Annotations["osko.dev/datasourceRef"],
-			},
-		},
-		Spec: oskov1alpha1.AlertManagerConfigSpec{
-			SecretRef: oskov1alpha1.SecretRef{
-				Name:      fmt.Sprintf("%s-alerting-config", slo.Name),
-				Namespace: slo.Namespace,
-			},
-		},
+// retireAlertManagerConfig deletes the AlertManagerConfig that releases up to
+// 0.0.24 created for each SLO. The configuration it may have pushed belongs to
+// the whole tenant, so it stays in Mimir.
+func (r *SLOReconciler) retireAlertManagerConfig(ctx context.Context, slo *openslov1.SLO) error {
+	amc := &oskov1alpha1.AlertManagerConfig{}
+	if err := r.Get(ctx, types.NamespacedName{Name: slo.Name + "-alerting", Namespace: slo.Namespace}, amc); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !isOwnedBySLO(amc, slo) {
+		return nil
 	}
 
-	if err := controllerutil.SetOwnerReference(slo, alertManagerConfig, r.Scheme); err != nil {
-		return nil, fmt.Errorf("failed to set owner reference: %w", err)
+	pushed := controllerutil.ContainsFinalizer(amc, "alertmanagerconfig.osko.dev/pushed")
+	if amc.Annotations[osko.RetiredAnnotation] != "true" {
+		metav1.SetMetaDataAnnotation(&amc.ObjectMeta, osko.RetiredAnnotation, "true")
+		amc.Finalizers = slices.DeleteFunc(amc.Finalizers, func(f string) bool {
+			return strings.HasPrefix(f, "alertmanagerconfig.osko.dev/")
+		})
+		if err := r.Update(ctx, amc); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if pushed && r.Recorder != nil {
+			r.Recorder.Event(slo, "Warning", "AlertManagerConfigRetired",
+				"OSKO no longer manages Alertmanager per SLO; the tenant keeps its configuration, see docs/alertmanager-configs.md")
+		}
 	}
-
-	return alertManagerConfig, nil
+	return client.IgnoreNotFound(r.Delete(ctx, amc))
 }

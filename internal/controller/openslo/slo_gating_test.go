@@ -109,7 +109,6 @@ func TestSLOGatesOwnedResourcesByBackend(t *testing.T) {
 		datasourceType string
 		magicAlerting  bool
 		wantMimirRule  bool
-		wantAMC        bool
 		wantParseError bool
 	}{
 		{name: "mimir pushes rules to a remote ruler", datasourceType: "mimir", wantMimirRule: true},
@@ -117,8 +116,8 @@ func TestSLOGatesOwnedResourcesByBackend(t *testing.T) {
 		{name: "thanos consumes the PrometheusRule instead", datasourceType: "thanos", wantMimirRule: false},
 		{name: "prometheus consumes the PrometheusRule instead", datasourceType: "prometheus", wantMimirRule: false},
 		{name: "victoriametrics consumes the PrometheusRule instead", datasourceType: "victoriametrics", wantMimirRule: false},
-		{name: "magic alerting on mimir creates an AlertManagerConfig", datasourceType: "mimir", magicAlerting: true, wantMimirRule: true, wantAMC: true},
-		{name: "magic alerting on thanos creates nothing", datasourceType: "thanos", magicAlerting: true, wantMimirRule: false, wantAMC: false},
+		{name: "magic alerting creates no AlertManagerConfig", datasourceType: "mimir", magicAlerting: true, wantMimirRule: true},
+		{name: "magic alerting on thanos creates nothing", datasourceType: "thanos", magicAlerting: true, wantMimirRule: false},
 		{name: "an empty type is rejected above rule generation", datasourceType: "", wantParseError: true},
 	}
 
@@ -183,21 +182,15 @@ func TestSLOGatesOwnedResourcesByBackend(t *testing.T) {
 
 			amc := &oskov1alpha1.AlertManagerConfig{}
 			amcErr := c.Get(ctx, types.NamespacedName{Name: "test-slo-alerting", Namespace: "default"}, amc)
-			if tt.wantAMC {
-				assert.NoError(t, amcErr,
-					"magic alerting on %s must create an AlertManagerConfig", tt.datasourceType)
-			} else {
-				assert.True(t, apierrors.IsNotFound(amcErr),
-					"no AlertManagerConfig expected for %s (magicAlerting=%v); got err=%v",
-					tt.datasourceType, tt.magicAlerting, amcErr)
-			}
+			assert.True(t, apierrors.IsNotFound(amcErr),
+				"the Alertmanager configuration belongs to the tenant, not to an SLO; got err=%v", amcErr)
 
 			got := &openslov1.SLO{}
 			require.NoError(t, c.Get(ctx, key, got))
 			assert.Equal(t, "True", got.Status.Ready,
 				"burn-rate rules live in the PrometheusRule and still fire, so the SLO stays Ready")
 
-			if tt.magicAlerting && !tt.wantAMC {
+			if tt.magicAlerting && !tt.wantMimirRule {
 				rec := r.Recorder.(*record.FakeRecorder)
 				var warned bool
 				for len(rec.Events) > 0 {
@@ -230,7 +223,6 @@ func TestSLOTransitionDeletesResourcesTheBackendCannotJustify(t *testing.T) {
 	r := &SLOReconciler{Client: c, Scheme: s, Recorder: rec}
 	ctx := context.Background()
 	key := types.NamespacedName{Name: "test-slo", Namespace: "default"}
-	amcKey := types.NamespacedName{Name: "test-slo-alerting", Namespace: "default"}
 
 	for i := 1; i <= 4; i++ {
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
@@ -239,8 +231,6 @@ func TestSLOTransitionDeletesResourcesTheBackendCannotJustify(t *testing.T) {
 
 	require.NoError(t, c.Get(ctx, key, &oskov1alpha1.MimirRule{}),
 		"precondition: mimir must have produced a MimirRule to orphan")
-	require.NoError(t, c.Get(ctx, amcKey, &oskov1alpha1.AlertManagerConfig{}),
-		"precondition: magic alerting on mimir must have produced an AlertManagerConfig")
 
 	live := &openslov1.Datasource{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "test-ds", Namespace: "default"}, live))
@@ -259,10 +249,6 @@ func TestSLOTransitionDeletesResourcesTheBackendCannotJustify(t *testing.T) {
 	mrErr := c.Get(ctx, key, &oskov1alpha1.MimirRule{})
 	assert.True(t, apierrors.IsNotFound(mrErr),
 		"thanos has no rule-write API, so the orphaned MimirRule must be deleted, not left pushing to the old Mimir; got err=%v", mrErr)
-
-	amcErr := c.Get(ctx, amcKey, &oskov1alpha1.AlertManagerConfig{})
-	assert.True(t, apierrors.IsNotFound(amcErr),
-		"thanos has no Alertmanager config API, so the orphaned AlertManagerConfig must be deleted; got err=%v", amcErr)
 
 	got := &openslov1.SLO{}
 	require.NoError(t, c.Get(ctx, key, got))

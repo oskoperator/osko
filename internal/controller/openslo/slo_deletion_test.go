@@ -8,11 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
 	oskov1alpha1 "github.com/oskoperator/osko/api/osko/v1alpha1"
@@ -70,32 +68,25 @@ func TestSLOWithoutObjectivesIsReportedNotReady(t *testing.T) {
 	assert.Equal(t, "False", got.Status.Ready)
 }
 
-// The AlertManagerConfig controller writes to a new object at once, so any
-// follow-up write by the SLO controller can lose to it.
-func TestAlertManagerConfigIsOwnedDespiteWriteConflicts(t *testing.T) {
+func TestPerSLOAlertManagerConfigIsRetired(t *testing.T) {
 	config.NewConfig()
 	ctx := context.Background()
 	slo := gatingSLO("mimir", true)
 	slo.Finalizers = []string{sloFinalizer}
+	generated := &oskov1alpha1.AlertManagerConfig{ObjectMeta: metav1.ObjectMeta{
+		Name: "test-slo-alerting", Namespace: "default", Finalizers: []string{"alertmanagerconfig.osko.dev/pushed"},
+		Labels: map[string]string{"app.kubernetes.io/managed-by": "osko-controller", "osko.dev/slo": "test-slo"},
+	}}
 
 	s := gatingTestScheme(t)
-	c := interceptor.NewClient(gatingClient(s, slo, gatingDatasource("mimir")), interceptor.Funcs{
-		Update: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if _, ok := obj.(*oskov1alpha1.AlertManagerConfig); ok {
-				return apierrors.NewConflict(schema.GroupResource{Resource: "alertmanagerconfigs"}, obj.GetName(), nil)
-			}
-			return w.Update(ctx, obj, opts...)
-		},
-	})
+	c := gatingClient(s, slo, generated, gatingDatasource("mimir"))
 	r := &SLOReconciler{Client: c, Scheme: s, Recorder: record.NewFakeRecorder(50)}
 	for range 4 {
-		_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(slo)})
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(slo)})
+		require.NoError(t, err)
 	}
-
-	got := &oskov1alpha1.AlertManagerConfig{}
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-slo-alerting"}, got))
-	require.Len(t, got.OwnerReferences, 1)
-	assert.Equal(t, "test-slo", got.OwnerReferences[0].Name)
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(generated), generated)),
+		"it must be gone at once, without waiting for a controller that would clean up Mimir")
 }
 
 func TestIsOwnedBySLORecognisesUnownedGeneratedObjects(t *testing.T) {

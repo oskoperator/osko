@@ -14,7 +14,7 @@ import (
 func (in *AlertCondition) DeepCopyInto(out *AlertCondition) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
-	in.ObjectMetaOpenSLO.DeepCopyInto(&out.ObjectMetaOpenSLO)
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
 	out.Spec = in.Spec
 	out.Status = in.Status
 }
@@ -104,7 +104,7 @@ func (in *AlertConditionStatus) DeepCopy() *AlertConditionStatus {
 func (in *AlertNotificationTarget) DeepCopyInto(out *AlertNotificationTarget) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
-	in.ObjectMetaOpenSLO.DeepCopyInto(&out.ObjectMetaOpenSLO)
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
 	out.Spec = in.Spec
 	out.Status = in.Status
 }

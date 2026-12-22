@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,9 @@ type pushRecord struct {
 const (
 	mimirRuleNamespace = "osko"
 	mimirRuleFinalizer = "finalizer.osko.dev/mimir"
+
+	// staleRetryPeriod is how soon to retry removing a group that is no longer wanted.
+	staleRetryPeriod = time.Minute
 )
 
 // +kubebuilder:rbac:groups=osko.dev,resources=mimirrules,verbs=get;list;watch;create;update;patch;delete
@@ -131,47 +135,34 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		log.Error(err, "Failed to create MimirClient")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
-	nextPush := r.RequeueAfterPeriod
-	for i := range groups {
-		content, err := fingerprint(&groups[i])
-		if err != nil {
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
-		if remaining := r.untilNextPush(desired[i], content); remaining > 0 {
-			nextPush = min(nextPush, remaining)
-			continue
-		}
-		r.pushes.Delete(desired[i])
-		if err := createMimirRuleGroupAPI(ctx, mimirClient, &groups[i]); err != nil {
-			log.Error(err, "Failed to create MimirRuleGroup", "group", groups[i].Name)
-			if statusErr := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
-				status.Ready = "False"
-			}); statusErr != nil {
-				log.Error(statusErr, "Failed to mark MimirRule not ready")
-			}
-			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupPushFailed",
-				fmt.Sprintf("Failed to push rule group %q to Mimir: %v", groups[i].Name, err))
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
-		r.pushes.Store(desired[i], pushRecord{fingerprint: content, at: time.Now()})
-	}
-
-	for _, group := range previous {
-		if slices.Contains(desired, group) {
-			continue
-		}
-		r.pushes.Delete(group)
-		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
-			log.Error(err, "Failed to delete a stale rule group", "group", group.Name)
-			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
-				fmt.Sprintf("Failed to delete stale rule group %q from Mimir: %v", group.Name, err))
-			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
-		}
+	nextPush, err := r.pushGroups(ctx, mimirRule, mimirClient, groups)
+	if err != nil {
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
 	if err := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
-		status.PushedGroups = desired
 		status.Ready = "True"
+	}); err != nil {
+		log.Error(err, "Failed to mark MimirRule ready")
+		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+
+	stale := slices.DeleteFunc(slices.Clone(previous), func(group oskov1alpha1.PushedRuleGroup) bool {
+		return slices.Contains(desired, group)
+	})
+	undeleted := r.deleteStaleGroups(ctx, mimirRule, stale)
+	if len(undeleted) < len(stale) {
+		// The old and new address of a moved group may lead to the same Mimir, in
+		// which case the deletion took the group that was just pushed with it.
+		if nextPush, err = r.pushGroups(ctx, mimirRule, mimirClient, groups); err != nil {
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+	}
+	if len(undeleted) > 0 {
+		nextPush = min(nextPush, staleRetryPeriod)
+	}
+	if err := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
+		status.PushedGroups = append(slices.Clone(desired), undeleted...)
 	}); err != nil {
 		log.Error(err, "Failed to update MimirRule status")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
@@ -227,6 +218,56 @@ func (r *MimirRuleReconciler) reconcileDelete(ctx context.Context, mimirRule *os
 	return ctrl.Result{}, nil
 }
 
+// pushGroups writes the groups that changed or are due to be rewritten, and
+// returns how long until the next one is due.
+func (r *MimirRuleReconciler) pushGroups(ctx context.Context, mimirRule *oskov1alpha1.MimirRule, mimirClient *mimirclient.MimirClient, groups []oskov1alpha1.RuleGroup) (time.Duration, error) {
+	nextPush := r.RequeueAfterPeriod
+	for i := range groups {
+		target := pushedGroup(groups[i].Name, &mimirRule.Spec.ConnectionDetails)
+		content, err := fingerprint(&groups[i])
+		if err != nil {
+			return 0, err
+		}
+		if remaining := r.untilNextPush(target, content); remaining > 0 {
+			nextPush = min(nextPush, remaining)
+			continue
+		}
+		r.pushes.Delete(target)
+		if err := createMimirRuleGroupAPI(ctx, mimirClient, &groups[i]); err != nil {
+			log := ctrllog.FromContext(ctx)
+			log.Error(err, "Failed to create MimirRuleGroup", "group", groups[i].Name)
+			if statusErr := r.updateStatus(ctx, client.ObjectKeyFromObject(mimirRule), func(status *oskov1alpha1.MimirRuleStatus) {
+				status.Ready = "False"
+			}); statusErr != nil {
+				log.Error(statusErr, "Failed to mark MimirRule not ready")
+			}
+			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupPushFailed",
+				fmt.Sprintf("Failed to push rule group %q to Mimir: %v", groups[i].Name, err))
+			return 0, err
+		}
+		r.pushes.Store(target, pushRecord{fingerprint: content, at: time.Now()})
+	}
+	return nextPush, nil
+}
+
+// deleteStaleGroups removes groups from Mimir and returns the ones it could not.
+// One that is unreachable must not hold up the others, nor the rules in use.
+func (r *MimirRuleReconciler) deleteStaleGroups(ctx context.Context, mimirRule *oskov1alpha1.MimirRule, groups []oskov1alpha1.PushedRuleGroup) []oskov1alpha1.PushedRuleGroup {
+	var failed []oskov1alpha1.PushedRuleGroup
+	for _, group := range groups {
+		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
+			ctrllog.FromContext(ctx).Error(err, "Failed to delete a stale rule group", "group", group.Name, "address", group.Address)
+			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
+				fmt.Sprintf("Failed to delete stale rule group %q from %s: %v", group.Name, group.Address, err))
+			failed = append(failed, group)
+			continue
+		}
+		r.pushes.Delete(group)
+		r.pushes.Delete(pushedGroup(group.Name, &mimirRule.Spec.ConnectionDetails))
+	}
+	return failed
+}
+
 // untilNextPush returns how long a group may stay as it is in Mimir, or zero when
 // it has to be pushed now.
 func (r *MimirRuleReconciler) untilNextPush(group oskov1alpha1.PushedRuleGroup, content string) time.Duration {
@@ -250,7 +291,7 @@ func fingerprint(group *oskov1alpha1.RuleGroup) (string, error) {
 }
 
 func pushedGroup(name string, connection *oskov1alpha1.ConnectionDetails) oskov1alpha1.PushedRuleGroup {
-	return oskov1alpha1.PushedRuleGroup{Name: name, Address: connection.Address, TargetTenant: connection.TargetTenant}
+	return oskov1alpha1.PushedRuleGroup{Name: name, Address: strings.TrimRight(connection.Address, "/"), TargetTenant: connection.TargetTenant}
 }
 
 // pushedGroups returns the groups this MimirRule may hold in Mimir. Releases up

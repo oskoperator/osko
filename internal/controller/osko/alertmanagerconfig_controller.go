@@ -212,6 +212,22 @@ func (r *AlertManagerConfigReconciler) findObjectsForSecret() func(ctx context.C
 	}
 }
 
+func (r *AlertManagerConfigReconciler) findObjectsForDatasource(ctx context.Context, ds client.Object) []reconcile.Request {
+	amcList := &oskov1alpha1.AlertManagerConfigList{}
+	if err := r.List(ctx, amcList, client.InNamespace(ds.GetNamespace())); err != nil {
+		ctrllog.FromContext(ctx).Error(err, errGetAMC)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range amcList.Items {
+		if amcList.Items[i].Annotations["osko.dev/datasourceRef"] == ds.GetName() {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&amcList.Items[i])})
+		}
+	}
+	return requests
+}
+
 // reconcileDelete removes the tenant's Alertmanager configuration, unless another
 // AlertManagerConfig still relies on it: Mimir holds one configuration per
 // tenant, so deleting it for one SLO would silence every other SLO there.
@@ -344,6 +360,11 @@ func (r *AlertManagerConfigReconciler) SetupWithManager(mgr ctrl.Manager) error 
 				UpdateFunc:  func(event.UpdateEvent) bool { return false },
 				GenericFunc: func(event.GenericEvent) bool { return false },
 			}),
+		).
+		Watches(
+			&openslov1.Datasource{},
+			handler.EnqueueRequestsFromMapFunc(r.findObjectsForDatasource),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		// One at a time: several objects can write or delete the same tenant's
 		// configuration, and deciding whether it is still used must not race.

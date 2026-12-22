@@ -97,6 +97,12 @@ unreachable the SLO waits for it. The `MimirRule` events name the failing group.
 with its address and tenant. It is written before a push, and cleanup deletes
 exactly that list, so it needs neither the `PrometheusRule` nor the `Datasource`.
 
+When a `Datasource` changes its address or tenant, or an SLO switches to another
+one, the rules are pushed to the new place first and then removed from the old
+one. If the old address no longer answers, its groups stay in `pushedGroups` and
+the removal is retried every minute. An Alertmanager configuration is pushed to
+the new tenant, but the copy in the old tenant is not removed.
+
 If Mimir is gone for good, release the SLO by removing the finalizer. Any rules
 left in Mimir then have to be deleted by hand:
 

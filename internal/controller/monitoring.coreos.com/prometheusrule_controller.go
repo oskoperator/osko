@@ -3,6 +3,7 @@ package monitoringcoreoscom
 import (
 	"context"
 	openslov1 "github.com/oskoperator/osko/api/openslo/v1"
+	sloc "github.com/oskoperator/osko/internal/controller/openslo"
 	"github.com/oskoperator/osko/internal/helpers"
 	"github.com/oskoperator/osko/internal/utils"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
@@ -14,10 +15,12 @@ import (
 	"k8s.io/client-go/util/retry"
 	"reflect"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 const (
@@ -200,6 +203,13 @@ func (r *PrometheusRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&openslov1.SLO{},
 			&handler.EnqueueRequestForObject{},
+		).
+		// A PrometheusRule shares its name with its SLO, so the SLOs affected by an
+		// SLI are also the PrometheusRules to regenerate.
+		Watches(
+			&openslov1.SLI{},
+			handler.EnqueueRequestsFromMapFunc(sloc.SLOsForSLI(r.Client)),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		Complete(r)
 }

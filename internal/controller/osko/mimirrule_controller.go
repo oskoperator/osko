@@ -2,10 +2,13 @@ package osko
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	mimirclient "github.com/grafana/mimir/pkg/mimirtool/client"
@@ -20,8 +23,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	oskov1alpha1 "github.com/oskoperator/osko/api/osko/v1alpha1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,9 +38,20 @@ import (
 // MimirRuleReconciler reconciles a MimirRule object
 type MimirRuleReconciler struct {
 	client.Client
-	Scheme             *runtime.Scheme
-	Recorder           record.EventRecorder
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
+	// RequeueAfterPeriod is how often unchanged rule groups are written again, which
+	// restores groups that were changed or deleted in Mimir directly.
 	RequeueAfterPeriod time.Duration
+
+	// pushes maps a PushedRuleGroup to its last pushRecord. It is kept in memory on
+	// purpose: a restart pushes everything once and so repairs any drift.
+	pushes sync.Map
+}
+
+type pushRecord struct {
+	fingerprint string
+	at          time.Time
 }
 
 const (
@@ -114,7 +131,17 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		log.Error(err, "Failed to create MimirClient")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
+	nextPush := r.RequeueAfterPeriod
 	for i := range groups {
+		content, err := fingerprint(&groups[i])
+		if err != nil {
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
+		if remaining := r.untilNextPush(desired[i], content); remaining > 0 {
+			nextPush = min(nextPush, remaining)
+			continue
+		}
+		r.pushes.Delete(desired[i])
 		if err := createMimirRuleGroupAPI(ctx, mimirClient, &groups[i]); err != nil {
 			log.Error(err, "Failed to create MimirRuleGroup", "group", groups[i].Name)
 			if statusErr := r.updateStatus(ctx, req.NamespacedName, func(status *oskov1alpha1.MimirRuleStatus) {
@@ -126,12 +153,14 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				fmt.Sprintf("Failed to push rule group %q to Mimir: %v", groups[i].Name, err))
 			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 		}
+		r.pushes.Store(desired[i], pushRecord{fingerprint: content, at: time.Now()})
 	}
 
 	for _, group := range previous {
 		if slices.Contains(desired, group) {
 			continue
 		}
+		r.pushes.Delete(group)
 		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
 			log.Error(err, "Failed to delete a stale rule group", "group", group.Name)
 			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
@@ -150,7 +179,7 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if reflect.DeepEqual(mimirRule.Spec.Groups, groups) {
 		log.V(1).Info("MimirRule is up to date")
-		return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
+		return ctrl.Result{RequeueAfter: nextPush}, nil
 	}
 
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -168,7 +197,7 @@ func (r *MimirRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	r.Recorder.Event(mimirRule, "Normal", "MimirRuleUpdated", "MimirRule updated successfully")
 	log.V(1).Info("MimirRule reconciled")
-	return ctrl.Result{RequeueAfter: r.RequeueAfterPeriod}, nil
+	return ctrl.Result{RequeueAfter: nextPush}, nil
 }
 
 // reconcileDelete works from the MimirRule alone: the PrometheusRule and the
@@ -181,6 +210,7 @@ func (r *MimirRuleReconciler) reconcileDelete(ctx context.Context, mimirRule *os
 	}
 
 	for _, group := range pushedGroups(mimirRule) {
+		r.pushes.Delete(group)
 		if err := deleteMimirRuleGroupAPI(ctx, group); err != nil {
 			log.Error(err, "Failed to delete MimirRule from the Mimir API", "group", group.Name)
 			r.Recorder.Event(mimirRule, "Warning", "MimirRuleGroupDeleteFailed",
@@ -195,6 +225,28 @@ func (r *MimirRuleReconciler) reconcileDelete(ctx context.Context, mimirRule *os
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 	return ctrl.Result{}, nil
+}
+
+// untilNextPush returns how long a group may stay as it is in Mimir, or zero when
+// it has to be pushed now.
+func (r *MimirRuleReconciler) untilNextPush(group oskov1alpha1.PushedRuleGroup, content string) time.Duration {
+	last, ok := r.pushes.Load(group)
+	if !ok {
+		return 0
+	}
+	record := last.(pushRecord)
+	if record.fingerprint != content {
+		return 0
+	}
+	return max(0, r.RequeueAfterPeriod-time.Since(record.at))
+}
+
+func fingerprint(group *oskov1alpha1.RuleGroup) (string, error) {
+	content, err := json.Marshal(group)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(content)), nil
 }
 
 func pushedGroup(name string, connection *oskov1alpha1.ConnectionDetails) oskov1alpha1.PushedRuleGroup {
@@ -326,5 +378,11 @@ func deleteMimirRuleGroupAPI(ctx context.Context, group oskov1alpha1.PushedRuleG
 func (r *MimirRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&oskov1alpha1.MimirRule{}).
+		// A MimirRule shares its name with the PrometheusRule it is built from.
+		Watches(
+			&monitoringv1.PrometheusRule{},
+			&handler.EnqueueRequestForObject{},
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
 		Complete(r)
 }

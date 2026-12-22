@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/go-logr/logr"
 	mimirclient "github.com/grafana/mimir/pkg/mimirtool/client"
@@ -16,6 +17,10 @@ import (
 
 const (
 	mimirRuleNamespace = "osko"
+
+	// BackendRequestTimeout bounds every request to a metrics backend, so one that
+	// hangs cannot occupy a reconcile worker forever.
+	BackendRequestTimeout = 30 * time.Second
 )
 
 type MimirClientConfig struct {
@@ -24,12 +29,17 @@ type MimirClientConfig struct {
 }
 
 func (m *MimirClientConfig) NewMimirClient() (*mimirclient.MimirClient, error) {
-	return mimirclient.New(
+	mimirClient, err := mimirclient.New(
 		mimirclient.Config{
 			Address: m.Address,
 			ID:      m.TenantId,
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+	mimirClient.Client.Timeout = BackendRequestTimeout
+	return mimirClient, nil
 }
 
 func NewMimirRule(slo *openslov1.SLO, rule *monitoringv1.PrometheusRule, connectionDetails *oskov1alpha1.ConnectionDetails) (mimirRule *oskov1alpha1.MimirRule, err error) {

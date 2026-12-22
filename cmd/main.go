@@ -63,13 +63,22 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	// The default of 20 requests per second is spent on writing status and owned
+	// objects, which leaves parallel reconciles waiting for each other.
+	restConfig := ctrl.GetConfigOrDie()
+	restConfig.QPS = 50
+	restConfig.Burst = 100
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 		},
 		// One malformed object must not take every other SLO down with it.
-		Controller:             ctrlconfig.Controller{RecoverPanic: ptr.To(true)},
+		Controller: ctrlconfig.Controller{
+			RecoverPanic:            ptr.To(true),
+			MaxConcurrentReconciles: config.Cfg.MaxConcurrentReconciles,
+		},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "ea6aa475.osko",

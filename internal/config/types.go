@@ -5,11 +5,12 @@ import (
 )
 
 type Config struct {
-	MimirRuleRequeuePeriod time.Duration
-	AlertingBurnRates      AlertingBurnRates
-	DefaultBaseWindow      time.Duration
-	AlertingTool           string
-	AlertSeverities        AlertSeverities
+	MimirRuleRequeuePeriod  time.Duration
+	MaxConcurrentReconciles int
+	AlertingBurnRates       AlertingBurnRates
+	DefaultBaseWindow       time.Duration
+	AlertingTool            string
+	AlertSeverities         AlertSeverities
 }
 
 // AlertingBurnRates holds one error-budget burn rate per alert tier. Both windows

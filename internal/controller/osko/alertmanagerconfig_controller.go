@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -344,5 +345,8 @@ func (r *AlertManagerConfigReconciler) SetupWithManager(mgr ctrl.Manager) error 
 				GenericFunc: func(event.GenericEvent) bool { return false },
 			}),
 		).
+		// One at a time: several objects can write or delete the same tenant's
+		// configuration, and deciding whether it is still used must not race.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
 }

@@ -93,6 +93,10 @@ func (r *PrometheusRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 
 			if err := r.Get(ctx, sloNamespacedName, slo); err != nil {
+				if apierrors.IsNotFound(err) {
+					log.V(1).Info("SLO is gone, leaving the PrometheusRule to garbage collection")
+					return ctrl.Result{}, nil
+				}
 				log.Error(err, "Failed to get SLO")
 				return ctrl.Result{}, err
 			}

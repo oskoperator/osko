@@ -34,3 +34,17 @@ func TestReconcileUnownedPrometheusRule(t *testing.T) {
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(rule), got))
 	assert.Equal(t, []string{"example.com/other"}, got.Finalizers)
 }
+
+func TestReconcilePrometheusRuleOfADeletedSLO(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, monitoringv1.AddToScheme(s))
+	require.NoError(t, openslov1.AddToScheme(s))
+	rule := &monitoringv1.PrometheusRule{ObjectMeta: metav1.ObjectMeta{
+		Name: "rule", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "openslo.com/v1", Kind: "SLO", Name: "gone", UID: "uid"}},
+	}}
+	r := &PrometheusRuleReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(rule).Build(), Scheme: s}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
+	require.NoError(t, err)
+}

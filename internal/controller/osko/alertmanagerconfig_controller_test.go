@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
@@ -208,4 +209,37 @@ func TestAlertManagerConfigRejectsCrossNamespaceSecret(t *testing.T) {
 	got := &oskov1alpha1.AlertManagerConfig{}
 	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "alerting"}, got))
 	assert.Equal(t, "False", got.Status.Ready)
+}
+
+// Releases up to 0.0.22 put their finalizer on every object before its first
+// push, so it does not prove that OSKO wrote the tenant's configuration.
+func TestAlertManagerConfigIgnoresTheLegacyFinalizer(t *testing.T) {
+	mimir := newFakeMimir(t)
+	mimir.alertmanager["tenant-a"] = "managed elsewhere"
+	objects := tenantObjects("a", mimir.URL, "tenant-a")
+	objects[0].SetFinalizers([]string{"alertmanagerconfig.osko.dev/finalizer"})
+	r, reconcile := newAMCReconciler(t, objects[0], objects[2])
+
+	require.NoError(t, r.Delete(context.Background(), tenantAMC("a", "")))
+	require.NoError(t, reconcile("a"))
+
+	assert.Equal(t, []string{"tenant-a"}, mimir.tenantsWithAlertmanager())
+	err := r.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "alerting"}, &oskov1alpha1.AlertManagerConfig{})
+	assert.True(t, apierrors.IsNotFound(err), "the object must not be stuck on the legacy finalizer")
+}
+
+func TestAlertManagerConfigReplacesTheLegacyFinalizerOnPush(t *testing.T) {
+	mimir := newFakeMimir(t)
+	objects := tenantObjects("a", mimir.URL, "tenant-a")
+	objects[0].SetFinalizers([]string{"alertmanagerconfig.osko.dev/finalizer"})
+	r, reconcile := newAMCReconciler(t, objects...)
+	require.NoError(t, reconcile("a"))
+
+	got := &oskov1alpha1.AlertManagerConfig{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: "a", Name: "alerting"}, got))
+	assert.Equal(t, []string{alertmanagerConfigFinalizer}, got.Finalizers)
+
+	require.NoError(t, r.Delete(context.Background(), got))
+	require.NoError(t, reconcile("a"))
+	assert.Empty(t, mimir.tenantsWithAlertmanager())
 }

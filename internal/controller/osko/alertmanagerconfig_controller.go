@@ -38,8 +38,13 @@ type AlertManagerConfigReconciler struct {
 }
 
 const (
-	errGetAMC                   = "Failed to get AlertmanagerConfig"
-	alertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/finalizer"
+	errGetAMC = "Failed to get AlertmanagerConfig"
+
+	// alertmanagerConfigFinalizer marks an object that has pushed to its tenant.
+	alertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/pushed"
+	// legacyAlertmanagerConfigFinalizer was set by releases up to 0.0.22 on every
+	// object, pushed or not, so it says nothing about the tenant.
+	legacyAlertmanagerConfigFinalizer = "alertmanagerconfig.osko.dev/finalizer"
 )
 
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -71,6 +76,13 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 		log.Error(err, errGetAMC)
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+	}
+
+	if controllerutil.RemoveFinalizer(amc, legacyAlertmanagerConfigFinalizer) {
+		if err := r.Update(ctx, amc); err != nil {
+			log.Error(err, "Failed to remove the legacy finalizer")
+			return ctrl.Result{}, errors.Transient(err, 5*time.Second)
+		}
 	}
 
 	if !amc.GetDeletionTimestamp().IsZero() {

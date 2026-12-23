@@ -203,6 +203,17 @@ func (c *Config) Receiver(name string) (*Receiver, error) {
 	return receiver, nil
 }
 
+// Raw returns a receiver as it is written in the AlertmanagerConfig.
+func (c *Config) Raw(name string) (map[string]any, error) {
+	raw, ok := c.receivers[name]
+	if !ok {
+		return nil, invalidf("%s has no receiver %q", c.Prefix, name)
+	}
+	var receiver map[string]any
+	err := json.Unmarshal(raw, &receiver)
+	return receiver, err
+}
+
 func (c *Config) receiverName(name string) string { return c.Prefix + "/" + name }
 
 // redact keeps credentials, such as a mistyped webhook URL, out of messages that

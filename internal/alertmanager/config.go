@@ -13,20 +13,12 @@ import (
 	"github.com/oskoperator/osko/internal/config"
 )
 
-// SLORoute sends an SLO's alerts to a receiver.
-type SLORoute struct {
-	Namespace string
-	SLO       string
-	Receiver  *Receiver
-	// Severities limits the route to these severity labels. Empty means all.
-	Severities []string
-}
-
 // Input is everything a tenant's configuration is generated from.
 type Input struct {
 	// Root supplies the root route, which receives whatever no SLO route takes.
-	Root   *Config
-	Routes []SLORoute
+	Root *Config
+	// SLOs are the configurations SLOSpec generated for the tenant's SLOs.
+	SLOs []*Config
 	// Severities are the severity labels in use, one map per alerting tool.
 	Severities []config.AlertToolSeverityMap
 	// GroupLabels are the labels that split an SLO into separate series.
@@ -40,15 +32,15 @@ type amConfig struct {
 }
 
 type route struct {
-	Receiver       string         `json:"receiver" yaml:"receiver,omitempty"`
-	MatcherList    []labelMatcher `json:"matchers" yaml:"-"`
+	Receiver       string         `json:"receiver,omitempty" yaml:"receiver,omitempty"`
+	MatcherList    []labelMatcher `json:"matchers,omitempty" yaml:"-"`
 	Matchers       []string       `json:"-" yaml:"matchers,omitempty"`
-	GroupBy        []string       `json:"groupBy" yaml:"group_by,omitempty"`
-	GroupWait      string         `json:"groupWait" yaml:"group_wait,omitempty"`
-	GroupInterval  string         `json:"groupInterval" yaml:"group_interval,omitempty"`
-	RepeatInterval string         `json:"repeatInterval" yaml:"repeat_interval,omitempty"`
-	Continue       bool           `json:"continue" yaml:"continue,omitempty"`
-	Routes         []*route       `json:"routes" yaml:"routes,omitempty"`
+	GroupBy        []string       `json:"groupBy,omitempty" yaml:"group_by,omitempty"`
+	GroupWait      string         `json:"groupWait,omitempty" yaml:"group_wait,omitempty"`
+	GroupInterval  string         `json:"groupInterval,omitempty" yaml:"group_interval,omitempty"`
+	RepeatInterval string         `json:"repeatInterval,omitempty" yaml:"repeat_interval,omitempty"`
+	Continue       bool           `json:"continue,omitempty" yaml:"continue,omitempty"`
+	Routes         []*route       `json:"routes,omitempty" yaml:"routes,omitempty"`
 }
 
 type inhibitRule struct {
@@ -63,7 +55,7 @@ type labelMatcher struct {
 	Name      string `json:"name"`
 	Value     string `json:"value"`
 	MatchType string `json:"matchType"`
-	Regex     bool   `json:"regex"`
+	Regex     bool   `json:"regex,omitempty"`
 }
 
 func convertMatchers(list []labelMatcher) []string {
@@ -97,21 +89,43 @@ func Build(in Input) ([]byte, error) {
 		cfg.Route.GroupBy = sloGroupBy
 	}
 
-	for _, r := range in.Routes {
-		receivers[r.Receiver.Name] = r.Receiver
+	var sloRoutes []*route
+	for _, slo := range slices.SortedFunc(slices.Values(in.SLOs), func(a, b *Config) int { return strings.Compare(a.Prefix, b.Prefix) }) {
+		part, partReceivers, err := slo.convert()
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(receivers, partReceivers)
+		sloRoutes = append(sloRoutes, part.Route)
 	}
 	severity := pagerDutySeverity(in.Severities)
 	for _, name := range slices.Sorted(maps.Keys(receivers)) {
 		cfg.Receivers = append(cfg.Receivers, withPagerDutyDefaults(*receivers[name], severity))
 	}
 
-	cfg.Route.Routes = append(sloRoutes(in.Routes), cfg.Route.Routes...)
-	cfg.InhibitRules = append(cfg.InhibitRules, inhibitRules(in.Severities, in.GroupLabels)...)
+	cfg.Route.Routes = append(sloRoutes, cfg.Route.Routes...)
+	cfg.InhibitRules = append(cfg.InhibitRules, converted(inhibitRules(in.Severities, in.GroupLabels, labelMatcher{Name: "slo_name", MatchType: "!="}))...)
 
 	if err := check(cfg); err != nil {
 		return nil, invalidf("%s: %v", in.Root.Prefix, err)
 	}
 	return yaml.Marshal(cfg)
+}
+
+// Check reports whether Build can use the configuration of an SLO.
+func (c *Config) Check() error {
+	cfg, receivers, err := c.convert()
+	if err != nil {
+		return err
+	}
+	cfg.Route = &route{Receiver: cfg.Route.Receiver, Routes: []*route{cfg.Route}}
+	for _, receiver := range receivers {
+		cfg.Receivers = append(cfg.Receivers, *receiver)
+	}
+	if err := check(cfg); err != nil {
+		return invalidf("%s: %v", c.Prefix, err)
+	}
+	return nil
 }
 
 // convert turns a whole AlertmanagerConfig into Alertmanager's format.
@@ -134,10 +148,7 @@ func (c *Config) convert() (amConfig, map[string]*Receiver, error) {
 			return cfg, nil, invalidf("%s: inhibitRules: %v", c.Prefix, err)
 		}
 	}
-	for i := range cfg.InhibitRules {
-		rule := &cfg.InhibitRules[i]
-		rule.Source, rule.Target = convertMatchers(rule.SourceList), convertMatchers(rule.TargetList)
-	}
+	cfg.InhibitRules = converted(cfg.InhibitRules)
 
 	receivers := map[string]*Receiver{}
 	for name := range c.receivers {
@@ -150,6 +161,13 @@ func (c *Config) convert() (amConfig, map[string]*Receiver, error) {
 	return cfg, receivers, nil
 }
 
+func converted(rules []inhibitRule) []inhibitRule {
+	for i := range rules {
+		rules[i].Source, rules[i].Target = convertMatchers(rules[i].SourceList), convertMatchers(rules[i].TargetList)
+	}
+	return rules
+}
+
 func (c *Config) convertRoute(r *route) {
 	if r.Receiver != "" {
 		r.Receiver = c.receiverName(r.Receiver)
@@ -160,69 +178,12 @@ func (c *Config) convertRoute(r *route) {
 	}
 }
 
-// sloRoutes returns one route per SLO that takes exactly the severities its
-// policies cover. Without that outer route, an alert would also continue into the
-// user's own routes and notify twice.
-func sloRoutes(routes []SLORoute) []*route {
-	type slo struct{ namespace, name string }
-	// The severities per receiver. A nil set means all of them.
-	receivers := map[slo]map[string]map[string]bool{}
-	for _, r := range routes {
-		key := slo{r.Namespace, r.SLO}
-		if receivers[key] == nil {
-			receivers[key] = map[string]map[string]bool{}
-		}
-		known, seen := receivers[key][r.Receiver.Name]
-		if len(r.Severities) == 0 || (seen && known == nil) {
-			receivers[key][r.Receiver.Name] = nil
-			continue
-		}
-		if known == nil {
-			known = map[string]bool{}
-			receivers[key][r.Receiver.Name] = known
-		}
-		for _, severity := range r.Severities {
-			known[severity] = true
-		}
-	}
-
-	var out []*route
-	for key, byReceiver := range receivers {
-		outer := &route{
-			Matchers: []string{matcher("slo_namespace", "=", key.namespace), matcher("slo_name", "=", key.name)},
-			GroupBy:  sloGroupBy,
-		}
-		covered, all := map[string]bool{}, false
-		for _, name := range slices.Sorted(maps.Keys(byReceiver)) {
-			inner := &route{Receiver: name, Continue: true}
-			if severities := byReceiver[name]; severities == nil {
-				all = true
-			} else {
-				inner.Matchers = severityMatcher(severities)
-				maps.Copy(covered, severities)
-			}
-			outer.Routes = append(outer.Routes, inner)
-		}
-		if !all {
-			outer.Matchers = append(outer.Matchers, severityMatcher(covered)...)
-		}
-		out = append(out, outer)
-	}
-	slices.SortFunc(out, func(a, b *route) int { return slices.Compare(a.Matchers, b.Matchers) })
-	return out
-}
-
-func severityMatcher(severities map[string]bool) []string {
-	return []string{matcher("severity", "=~", anyOf(slices.Sorted(maps.Keys(severities))))}
-}
-
 // inhibitRules lets each tier silence the quieter ones of the same SLO. The
-// matcher on slo_name matters: Alertmanager treats a label missing on both sides
+// scope has to match on slo_name: Alertmanager treats a label missing on both sides
 // as equal, so without it unrelated alerts would silence each other.
-func inhibitRules(severities []config.AlertToolSeverityMap, groupLabels []string) []inhibitRule {
+func inhibitRules(severities []config.AlertToolSeverityMap, groupLabels []string, scope ...labelMatcher) []inhibitRule {
 	equal := append([]string{"slo_namespace", "slo_name"}, slices.Sorted(slices.Values(groupLabels))...)
 	equal = slices.Compact(equal)
-	fromSLO := matcher("slo_name", "!=", "")
 
 	var rules []inhibitRule
 	seen := map[string]bool{}
@@ -240,13 +201,15 @@ func inhibitRules(severities []config.AlertToolSeverityMap, groupLabels []string
 			}
 			seen[source+"/"+anyOf(quieter)] = true
 			rules = append(rules, inhibitRule{
-				Source: []string{fromSLO, matcher("severity", "=", source)},
-				Target: []string{fromSLO, matcher("severity", "=~", anyOf(quieter))},
-				Equal:  equal,
+				SourceList: append(slices.Clone(scope), labelMatcher{Name: "severity", Value: source, MatchType: "="}),
+				TargetList: append(slices.Clone(scope), labelMatcher{Name: "severity", Value: anyOf(quieter), MatchType: "=~"}),
+				Equal:      equal,
 			})
 		}
 	}
-	slices.SortStableFunc(rules, func(a, b inhibitRule) int { return slices.Compare(a.Source, b.Source) })
+	slices.SortStableFunc(rules, func(a, b inhibitRule) int {
+		return strings.Compare(a.SourceList[len(scope)].Value, b.SourceList[len(scope)].Value)
+	})
 	return rules
 }
 

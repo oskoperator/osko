@@ -16,8 +16,12 @@ rules:
     resources:
       - alertmanagerconfigs
     verbs:
+      - create
+      - delete
       - get
       - list
+      - patch
+      - update
       - watch
   - apiGroups:
       - monitoring.coreos.com

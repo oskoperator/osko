@@ -25,6 +25,7 @@ When an SLO is created, it **owns** these resources via `OwnerReferences`:
 | `SLI` | When using `spec.indicator` (inline SLI) | SLO-specific service level indicator |
 | `PrometheusRule` | Always created | SLO monitoring rules |
 | `MimirRule` | Always created | Mimir-specific rules |
+| `AlertmanagerConfig` of Prometheus Operator | With magic alerting and alert policies | Routes and receivers of the SLO's alerts |
 
 ### Referenced Resources (Preserved)
 
@@ -209,7 +210,7 @@ spec:
   # ... rest of spec
 ```
 
-**Ownership**: SLO owns PrometheusRule and MimirRule, which now include burn-rate alerts.
+**Ownership**: SLO owns PrometheusRule and MimirRule, which now include burn-rate alerts. With alert policies it also owns an AlertmanagerConfig that routes them.
 
 ## Best Practices
 

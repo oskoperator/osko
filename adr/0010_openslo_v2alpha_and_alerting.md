@@ -49,11 +49,11 @@ spec:
   target: pagerduty                             # or slack, webhook
 ```
 
-Slack also needs `osko.dev/channel`. `osko.dev/receiverRef` stays, for receivers that need more
+Slack can also set `osko.dev/channel`. `osko.dev/receiverRef` stays, for receivers that need more
 than this. A target with neither is reported and does not hold up the others.
 
 **Limit:** by default Prometheus Operator only routes alerts whose `namespace` label is the
-namespace of the `AlertmanagerConfig`. OSKO will set that label to the namespace of the SLO, except
+namespace of the `AlertmanagerConfig`. OSKO sets that label to the namespace of the SLO, except
 where `osko.dev/groupBy` uses it. Such SLOs need `alertmanagerConfigMatcherStrategy: None`.
 
 ## Decision 2: OSKO's AlertManagerConfig goes away
@@ -140,7 +140,8 @@ own removes the pin, and the converter then replaces ours and supports all of it
 
 Each step is a pull request that can be released alone.
 
-1. Receivers from notification targets, the generated `AlertmanagerConfig`, and
+1. Receivers from notification targets and the generated `AlertmanagerConfig`. Then, separately because
+   it changes who may write and delete the configuration of a tenant,
    `connectionDetails.alertmanagerConfigRef`. Deprecate `AlertManagerConfig`.
 2. Alerts from `AlertCondition`.
 3. The internal model and v2alpha for all kinds, including `DataSource`.

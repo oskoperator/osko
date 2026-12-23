@@ -42,13 +42,6 @@ func parse(t *testing.T, prefix, spec string) *Config {
 	return cfg
 }
 
-func receiver(t *testing.T, cfg *Config, name string) *Receiver {
-	t.Helper()
-	r, err := cfg.Receiver(name)
-	require.NoError(t, err)
-	return r
-}
-
 const rootSpec = `
 receivers:
   - name: ops
@@ -74,38 +67,74 @@ inhibitRules:
     equal: [node]
 `
 
-const teamSpec = `
-receivers:
-  - name: pager
-    pagerdutyConfigs:
-      - routingKey: {name: pd, key: team}
-        severity: critical
-        details: [{key: runbook, value: wiki}]
-  - name: hook
-    webhookConfigs:
-      - url: https://example.com/hook
-  - name: mail
-    emailConfigs:
-      - to: team@example.com
-route:
-  receiver: mail
-`
+func rawReceiver(t *testing.T, spec string) map[string]any {
+	t.Helper()
+	var decoded map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(spec), &decoded))
+	return decoded
+}
+
+// generated returns the configuration of an SLO the way a tenant reads it back.
+func generated(t *testing.T, slo SLO) *Config {
+	t.Helper()
+	spec, err := slo.Spec()
+	require.NoError(t, err)
+	out, err := yaml.Marshal(spec)
+	require.NoError(t, err)
+	cfg := parse(t, slo.Namespace+"/"+slo.Name, string(out))
+	require.NoError(t, cfg.Check())
+	return cfg
+}
 
 func input(t *testing.T) Input {
-	team := parse(t, "a/team", teamSpec)
-	pager, hook := receiver(t, team, "pager"), receiver(t, team, "hook")
+	opsgenie := config.AlertSeveritiesByTool("opsgenie")
+	pager := rawReceiver(t, `{name: pager, pagerdutyConfigs: [{routingKey: {name: pd, key: team}, severity: critical, details: [{key: runbook, value: wiki}]}]}`)
+	hook := rawReceiver(t, `{name: hook, webhookConfigs: [{url: "https://example.com/hook"}]}`)
 	return Input{
 		Root: parse(t, "ops/routing", rootSpec),
-		Routes: []SLORoute{
-			{Namespace: "a", SLO: "api", Receiver: hook, Severities: []string{"P2"}},
-			{Namespace: "a", SLO: "api", Receiver: pager, Severities: []string{"P1"}},
-			{Namespace: "a", SLO: "api", Receiver: pager, Severities: []string{"P2"}},
-			{Namespace: "a", SLO: "web", Receiver: hook, Severities: []string{"P1"}},
-			{Namespace: "a", SLO: "web", Receiver: hook},
+		SLOs: []*Config{
+			generated(t, SLO{Namespace: "a", Name: "api", Severities: opsgenie, Receivers: []SLOReceiver{
+				{Receiver: hook, Severities: []string{"P2"}},
+				{Receiver: pager, Severities: []string{"P1"}},
+				{Receiver: pager, Severities: []string{"P2"}},
+			}}),
+			generated(t, SLO{Namespace: "a", Name: "web", Severities: opsgenie, Receivers: []SLOReceiver{
+				{Receiver: hook, Severities: []string{"P1"}},
+				{Receiver: hook},
+			}}),
 		},
-		Severities:  []config.AlertToolSeverityMap{config.AlertSeveritiesByTool("opsgenie"), config.AlertSeveritiesByTool("pagerduty")},
+		Severities:  []config.AlertToolSeverityMap{opsgenie, config.AlertSeveritiesByTool("pagerduty")},
 		GroupLabels: []string{"region"},
 	}
+}
+
+func TestTargetsBecomeReceivers(t *testing.T) {
+	severities := config.AlertSeveritiesByTool("pagerduty")
+	var receivers []SLOReceiver
+	for _, target := range []Target{
+		{Name: "on-call", Kind: "pagerduty", SecretName: "pd", SecretKey: "key"},
+		{Name: "chat", Kind: "slack", SecretName: "slack", SecretKey: "url", Channel: "#slo"},
+		{Name: "hook", Kind: "webhook", SecretName: "slack", SecretKey: "hook"},
+	} {
+		receiver, err := target.Receiver(severities)
+		require.NoError(t, err)
+		receivers = append(receivers, SLOReceiver{Receiver: receiver})
+	}
+	cfg := build(t, Input{Root: parse(t, "ops/routing", rootSpec), SLOs: []*Config{
+		generated(t, SLO{Namespace: "a", Name: "api", Severities: severities, Receivers: receivers}),
+	}})
+	byName := map[string]amconfig.Receiver{}
+	for _, r := range cfg.Receivers {
+		byName[r.Name] = r
+	}
+	assert.Equal(t, "secret-pd-key", string(byName["a/api/on-call"].PagerdutyConfigs[0].RoutingKey))
+	assert.Contains(t, byName["a/api/on-call"].PagerdutyConfigs[0].Severity, "SEV_1", "PagerDuty rejects the label itself")
+	assert.Equal(t, "https://hooks.slack.com/url", byName["a/api/chat"].SlackConfigs[0].APIURL.String())
+	assert.Equal(t, "#slo", byName["a/api/chat"].SlackConfigs[0].Channel)
+	assert.Equal(t, "https://hooks.slack.com/hook", byName["a/api/hook"].WebhookConfigs[0].URL.String())
+
+	_, err := Target{Name: "mail", Kind: "email"}.Receiver(severities)
+	assert.ErrorAs(t, err, new(InvalidError))
 }
 
 func TestAlertsReachTheirReceivers(t *testing.T) {
@@ -116,10 +145,10 @@ func TestAlertsReachTheirReceivers(t *testing.T) {
 		labels model.LabelSet
 		want   []string
 	}{
-		{"one receiver", model.LabelSet{"slo_namespace": "a", "slo_name": "api", "severity": "P1"}, []string{"a/team/pager"}},
-		{"two receivers", model.LabelSet{"slo_namespace": "a", "slo_name": "api", "severity": "P2"}, []string{"a/team/hook", "a/team/pager"}},
+		{"one receiver", model.LabelSet{"slo_namespace": "a", "slo_name": "api", "severity": "P1"}, []string{"a/api/pager"}},
+		{"two receivers", model.LabelSet{"slo_namespace": "a", "slo_name": "api", "severity": "P2"}, []string{"a/api/hook", "a/api/pager"}},
 		{"severity no policy covers", model.LabelSet{"slo_namespace": "a", "slo_name": "api", "severity": "P3"}, []string{"ops/routing/tickets"}},
-		{"covered severity skips the root's own routes", model.LabelSet{"slo_namespace": "a", "slo_name": "web", "severity": "P4"}, []string{"a/team/hook"}},
+		{"covered severity skips the root's own routes", model.LabelSet{"slo_namespace": "a", "slo_name": "web", "severity": "P4"}, []string{"a/web/hook"}},
 		{"same SLO name in another namespace", model.LabelSet{"slo_namespace": "b", "slo_name": "api", "severity": "P1"}, []string{"ops/routing/ops"}},
 		{"not from an SLO", model.LabelSet{"alertname": "NodeDown", "severity": "critical"}, []string{"ops/routing/ops"}},
 	}
@@ -145,16 +174,16 @@ func TestReceiversAreConverted(t *testing.T) {
 	for _, r := range cfg.Receivers {
 		byName[r.Name] = r
 	}
-	assert.Len(t, byName, 5, "the root's receivers and the two the SLOs use")
-	assert.Equal(t, "secret-pd-team", string(byName["a/team/pager"].PagerdutyConfigs[0].RoutingKey))
-	assert.Equal(t, "critical", byName["a/team/pager"].PagerdutyConfigs[0].Severity, "what the user set is kept")
-	assert.Equal(t, "wiki", byName["a/team/pager"].PagerdutyConfigs[0].Details["runbook"])
+	assert.Len(t, byName, 6, "the root's receivers and those of each SLO")
+	assert.Equal(t, "secret-pd-team", string(byName["a/api/pager"].PagerdutyConfigs[0].RoutingKey))
+	assert.Equal(t, "critical", byName["a/api/pager"].PagerdutyConfigs[0].Severity, "what the user set is kept")
+	assert.Equal(t, "wiki", byName["a/api/pager"].PagerdutyConfigs[0].Details["runbook"])
 	assert.Equal(t, "#tickets", byName["ops/routing/tickets"].SlackConfigs[0].Channel)
-	assert.Equal(t, "https://example.com/hook", byName["a/team/hook"].WebhookConfigs[0].URL.String())
+	assert.Equal(t, "https://example.com/hook", byName["a/api/hook"].WebhookConfigs[0].URL.String())
 }
 
 func TestUnsupportedPartsAreRejected(t *testing.T) {
-	team := parse(t, "a/team", teamSpec)
+	team := parse(t, "a/team", "{route: {receiver: mail}, receivers: [{name: mail, emailConfigs: [{to: team@example.com}]}]}")
 	_, err := team.Receiver("mail")
 	assert.ErrorContains(t, err, "emailConfigs")
 	assert.ErrorAs(t, err, new(InvalidError))
@@ -236,7 +265,7 @@ func TestBuildIsDeterministic(t *testing.T) {
 	first, err := Build(input(t))
 	require.NoError(t, err)
 	reordered := input(t)
-	slices.Reverse(reordered.Routes)
+	slices.Reverse(reordered.SLOs)
 	slices.Reverse(reordered.Severities)
 	second, err := Build(reordered)
 	require.NoError(t, err)

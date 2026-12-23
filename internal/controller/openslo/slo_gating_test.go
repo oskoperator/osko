@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
@@ -117,7 +116,7 @@ func TestSLOGatesOwnedResourcesByBackend(t *testing.T) {
 		{name: "prometheus consumes the PrometheusRule instead", datasourceType: "prometheus", wantMimirRule: false},
 		{name: "victoriametrics consumes the PrometheusRule instead", datasourceType: "victoriametrics", wantMimirRule: false},
 		{name: "magic alerting creates no AlertManagerConfig", datasourceType: "mimir", magicAlerting: true, wantMimirRule: true},
-		{name: "magic alerting on thanos creates nothing", datasourceType: "thanos", magicAlerting: true, wantMimirRule: false},
+		{name: "magic alerting on thanos creates no MimirRule either", datasourceType: "thanos", magicAlerting: true, wantMimirRule: false},
 		{name: "an empty type is rejected above rule generation", datasourceType: "", wantParseError: true},
 	}
 
@@ -189,17 +188,6 @@ func TestSLOGatesOwnedResourcesByBackend(t *testing.T) {
 			require.NoError(t, c.Get(ctx, key, got))
 			assert.Equal(t, "True", got.Status.Ready,
 				"burn-rate rules live in the PrometheusRule and still fire, so the SLO stays Ready")
-
-			if tt.magicAlerting && !tt.wantMimirRule {
-				rec := r.Recorder.(*record.FakeRecorder)
-				var warned bool
-				for len(rec.Events) > 0 {
-					if strings.Contains(<-rec.Events, "MagicAlertingUnsupported") {
-						warned = true
-					}
-				}
-				assert.True(t, warned, "the operator must be told why no routing config was written")
-			}
 		})
 	}
 }

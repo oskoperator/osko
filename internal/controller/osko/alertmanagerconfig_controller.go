@@ -46,8 +46,7 @@ const (
 	// touching the configuration it once pushed.
 	RetiredAnnotation = "osko.dev/retired"
 
-	readyCondition           = "Ready"
-	policiesAppliedCondition = "AlertPoliciesApplied"
+	readyCondition = "Ready"
 )
 
 // AlertManagerConfigReconciler writes the Alertmanager configuration of a tenant.
@@ -73,7 +72,6 @@ type alertmanagerPush struct {
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=osko.dev,resources=alertmanagerconfigs/finalizers,verbs=update
-// +kubebuilder:rbac:groups=monitoring.coreos.com,resources=alertmanagerconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
 
 func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -127,6 +125,11 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
+	if generated.pending {
+		// Writing now would drop the routes of that SLO until the next write.
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
 	next, err := r.push(ctx, amc, location, generated.content)
 	if err != nil {
 		if reportErr := r.report(ctx, amc, metav1.ConditionFalse, "PushFailed", err.Error()); reportErr != nil {
@@ -135,12 +138,9 @@ func (r *AlertManagerConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	if err := r.reportIgnored(ctx, amc, generated.ignored); err != nil {
-		return ctrl.Result{}, err
-	}
 	if len(generated.problems) > 0 {
 		return ctrl.Result{RequeueAfter: next}, r.report(ctx, amc, metav1.ConditionFalse, "Incomplete",
-			"the configuration was written without these routes: "+strings.Join(generated.problems, "; "))
+			"the configuration was written without the routes of these SLOs: "+strings.Join(generated.problems, "; "))
 	}
 	return ctrl.Result{RequeueAfter: next}, r.report(ctx, amc, metav1.ConditionTrue, "Pushed", "the configuration is in the Alertmanager")
 }
@@ -302,20 +302,8 @@ func (r *AlertManagerConfigReconciler) report(ctx context.Context, amc *oskov1al
 	return r.updateStatus(ctx, amc, func(s *oskov1alpha1.AlertManagerConfigStatus) {
 		meta.SetStatusCondition(&s.Conditions, metav1.Condition{Type: readyCondition, Status: status, Reason: reason, Message: message})
 		s.Ready = string(status)
-	})
-}
-
-// reportIgnored names the valid OpenSLO settings that OSKO does not act on.
-func (r *AlertManagerConfigReconciler) reportIgnored(ctx context.Context, amc *oskov1alpha1.AlertManagerConfig, ignored []string) error {
-	return r.updateStatus(ctx, amc, func(s *oskov1alpha1.AlertManagerConfigStatus) {
-		if len(ignored) == 0 {
-			meta.RemoveStatusCondition(&s.Conditions, policiesAppliedCondition)
-			return
-		}
-		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
-			Type: policiesAppliedCondition, Status: metav1.ConditionFalse, Reason: "SettingsIgnored",
-			Message: truncate("OSKO does not act on these settings: " + strings.Join(ignored, "; ")),
-		})
+		// 0.0.25 reported here what an SLO now reports itself.
+		meta.RemoveStatusCondition(&s.Conditions, policiesAppliedCondition)
 	})
 }
 
@@ -414,23 +402,29 @@ func (r *AlertManagerConfigReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			func(*oskov1alpha1.AlertManagerConfig, client.Object) bool { return true })), changed).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.requests(usesSecret)),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
-		Watches(&openslov1.SLO{}, generating, specOrAnnotations).
-		Watches(&openslov1.AlertPolicy{}, generating, changed).
-		Watches(&openslov1.AlertCondition{}, generating, changed).
-		Watches(&openslov1.AlertNotificationTarget{}, generating, specOrAnnotations)
+		Watches(&openslov1.SLO{}, generating, specOrAnnotations)
 
-	// Watching a kind that is not installed would stop the whole operator.
-	gvk := prometheusAlertmanagerConfig().GroupVersionKind()
-	switch _, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); {
-	case meta.IsNoMatchError(err):
-		mgr.GetLogger().Info("The AlertmanagerConfig CRD of Prometheus Operator is not installed, so OSKO will not notice changes to such objects until it restarts")
-	case err != nil:
+	installed, err := alertmanagerConfigInstalled(mgr)
+	if err != nil {
 		return err
-	default:
+	}
+	if installed {
 		b = b.Watches(prometheusAlertmanagerConfig(), generating, changed)
 	}
 
 	// One at a time: several objects can write or delete the same tenant's
 	// configuration, and deciding whether it is still used must not race.
 	return b.WithOptions(controller.Options{MaxConcurrentReconciles: 1}).Complete(r)
+}
+
+// alertmanagerConfigInstalled says whether Prometheus Operator's kind can be
+// watched: watching one that is not installed would stop the whole operator.
+func alertmanagerConfigInstalled(mgr ctrl.Manager) (bool, error) {
+	gvk := prometheusAlertmanagerConfig().GroupVersionKind()
+	_, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	if meta.IsNoMatchError(err) {
+		mgr.GetLogger().Info("The AlertmanagerConfig CRD of Prometheus Operator is not installed, so OSKO cannot route alerts until it is installed and OSKO restarts")
+		return false, nil
+	}
+	return err == nil, err
 }

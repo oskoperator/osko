@@ -309,11 +309,6 @@ func (r *SLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)
 	}
 
-	if slo.Annotations["osko.dev/magicAlerting"] == "true" && !backendType.SupportsMagicAlerting() && r.Recorder != nil {
-		r.Recorder.Event(slo, "Warning", "MagicAlertingUnsupported", fmt.Sprintf(
-			"magicAlerting is not supported for %q datasources; route the generated burn-rate alerts at your ruler instead, see docs/labels-and-annotations.md",
-			ds.Spec.Type))
-	}
 	if err := r.retireAlertManagerConfig(ctx, slo); err != nil {
 		log.Error(err, "Failed to retire the AlertManagerConfig")
 		return ctrl.Result{}, errors.Transient(err, 5*time.Second)

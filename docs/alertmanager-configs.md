@@ -65,19 +65,27 @@ OSKO adds to it:
 If Prometheus Operator runs in the same cluster and selects this object, it uses it
 for its own Alertmanager as well.
 
-### Sending an SLO's alerts somewhere else
+## Sending an SLO's alerts somewhere else
 
-Use the alert policies of OpenSLO. OpenSLO leaves the details of a notification target
-to the implementation, so an annotation connects it to a receiver, as
-`<AlertmanagerConfig>/<receiver>`:
+Use the alert policies of OpenSLO. OSKO turns them into a Prometheus Operator
+`AlertmanagerConfig` with the name and namespace of the SLO, which belongs to the SLO and
+is deleted with it:
+
+- **Mimir**: OSKO merges it into the tenant's configuration, if an `AlertManagerConfig`
+  [generates](#generating-the-configuration) that one.
+- **Prometheus and Thanos**: Prometheus Operator picks it up, see
+  [below](#with-prometheus-operators-alertmanager).
+
+OpenSLO leaves the details of a notification target to the implementation, so an
+annotation names the credentials, as `<Secret>/<key>`:
 
 ```yaml
 apiVersion: openslo.com/v1
 kind: AlertNotificationTarget
 metadata:
-  name: team-pager
+  name: on-call
   annotations:
-    osko.dev/receiverRef: team/pager
+    osko.dev/secretRef: pagerduty/routing-key
 spec:
   target: pagerduty
 ---
@@ -98,26 +106,66 @@ spec:
         conditions:
           - conditionRef: page
         notificationTargets:
-          - targetRef: team-pager
+          - targetRef: on-call
   # ...
 ```
 
-- The SLO can be in any namespace, as long as its Datasource has the same address and
-  tenant as the one of the `AlertManagerConfig`. Policies, conditions, targets,
-  `AlertmanagerConfig` objects and Secrets are looked up in the namespace of the SLO.
+| `spec.target` | The key holds | |
+| --- | --- | --- |
+| `pagerduty` | an Events API v2 integration key | |
+| `slack` | the webhook URL | `osko.dev/channel` sets the channel |
+| `webhook` | the URL | |
+
+For anything else, write the receiver yourself in an `AlertmanagerConfig` and name it with
+`osko.dev/receiverRef: <AlertmanagerConfig>/<receiver>` instead. Only that receiver is
+used, not the routes next to it.
+
+- Policies, conditions, targets, `AlertmanagerConfig` objects and Secrets are looked up in
+  the namespace of the SLO. For Mimir the SLO can be in any namespace, as long as its
+  Datasource has the same address and tenant as the one of the `AlertManagerConfig`.
 - The `severity` of a condition is `page` (the two fast tiers), `ticket` (the two slow
   ones) or a severity label such as `P1`. A policy without conditions covers all.
 - Alerts that a policy covers go only to its targets. All others follow the root route.
-- Of an `AlertmanagerConfig` used this way only the receiver matters, not its routes.
+
+The `AlertPoliciesApplied` condition of the SLO says whether this worked:
+
+| Reason | Meaning |
+| --- | --- |
+| `Applied` | The alerts follow the policies. |
+| `Incomplete` | The listed targets are broken. Their alerts go to the other targets of the policy, or follow the root route if there are none. |
+| `SettingsIgnored` | It works, but OSKO does not act on the listed settings. |
+| `NoAlerts` | The SLO has policies but no `osko.dev/magicAlerting`, so there are no alerts to route. |
+
+### With Prometheus Operator's Alertmanager
+
+The `Alertmanager` object has to select the generated objects. They carry the labels of the
+SLO and these:
+
+```yaml
+kind: Alertmanager
+spec:
+  alertmanagerConfigSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: osko
+  alertmanagerConfigNamespaceSelector: {}
+```
+
+- By default Prometheus Operator applies an object only to alerts whose `namespace` label is
+  the namespace of the object. The alerts of OSKO carry it, except where `osko.dev/groupBy`
+  contains `namespace`. Those SLOs need `alertmanagerConfigMatcherStrategy: {type: None}`.
+- Prometheus Operator lets an alert continue to the routes after the one it matched, so
+  alerts can reach the receivers of other objects as well.
+- An Alertmanager that selects the objects of SLOs on Mimir only uses them if it receives
+  the alerts of those SLOs too.
 
 ### What is not supported
 
-- Receivers other than PagerDuty, Slack and webhook, their `httpConfig`, and time
+- For Mimir, receivers other than PagerDuty, Slack and webhook, their `httpConfig`, and time
   intervals. An object that uses them is rejected with the name of the field, not
-  applied in part. Use `spec.secretRef` if you need them.
+  applied in part. Use `spec.secretRef` if you need them. Prometheus Operator supports
+  all of its own receivers.
 - The `op`, `threshold`, `lookbackWindow` and `alertAfter` of a condition, because OSKO
-  generates its own burn-rate alerts, and `alertWhenNoData`. The `AlertPoliciesApplied`
-  condition lists where they are set.
+  generates its own burn-rate alerts, and `alertWhenNoData`.
 - `alertWhenBreaching` and `alertWhenResolved` have no effect. The `sendResolved` of the
   receiver decides whether a resolved alert is sent.
 
@@ -152,7 +200,7 @@ The `Ready` condition of the `AlertManagerConfig` says what happened:
 | Reason | Meaning |
 | --- | --- |
 | `Pushed` | The configuration is in Mimir. |
-| `Incomplete` | It is in Mimir, but the listed SLOs have a broken reference, so their alerts follow the root route. |
+| `Incomplete` | It is in Mimir, but without the routes of the listed SLOs, for example because a Secret is gone. Their alerts follow the root route. |
 | `InvalidConfiguration` | Nothing was written. The message says what to fix. |
 | `AlreadyManaged` | Another `AlertManagerConfig` writes this tenant. It takes over if that one goes away. |
 | `PushFailed` | Mimir could not be reached or rejected the configuration. OSKO retries. |

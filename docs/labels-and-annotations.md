@@ -55,20 +55,33 @@ Accepts the string "true" as the only valid input.
 osko.dev/magicAlerting: "true"
 ```
 
-Supported only on `mimir` and `cortex` datasources — the two backends that expose an
-Alertmanager configuration API. On `thanos`, `prometheus` and `victoriametrics` it emits
-a `MagicAlertingUnsupported` warning event and the SLO remains Ready, because the
-burn-rate alerting rules are generated regardless. Only the Alertmanager routing
-configuration is skipped.
+The alerts are generated for every type of Datasource. The annotation alone does not
+configure any routing: the SLO's alert policies do that, see
+[Alertmanager configs](alertmanager-configs.md#sending-an-slos-alerts-somewhere-else).
 
-The annotation alone does not configure any routing. OSKO routes these alerts by the
-SLO's alert policies once an `AlertManagerConfig` manages the tenant's configuration.
-See [Alertmanager configs](alertmanager-configs.md).
+### `osko.dev/secretRef`
+
+Set on an `AlertNotificationTarget`, also an inline one. Names the credentials of the
+target, as `<Secret>/<key>`, in the namespace of the SLO. See
+[Alertmanager configs](alertmanager-configs.md#sending-an-slos-alerts-somewhere-else).
+
+```yaml
+osko.dev/secretRef: pagerduty/routing-key
+```
+
+### `osko.dev/channel`
+
+Set next to `osko.dev/secretRef` on a target of type `slack`. Without it, Slack uses the
+channel of the webhook.
+
+```yaml
+osko.dev/channel: "#checkout-alerts"
+```
 
 ### `osko.dev/receiverRef`
 
-Set on an `AlertNotificationTarget`, also an inline one. Names the receiver that
-implements it, as `<AlertmanagerConfig>/<receiver>`, both in the same namespace. See
+Set on an `AlertNotificationTarget` instead of `osko.dev/secretRef`, for receivers that
+need more than a Secret. Names the receiver that implements it, as `<AlertmanagerConfig>/<receiver>`, both in the same namespace. See
 [Alertmanager configs](alertmanager-configs.md#sending-an-slos-alerts-somewhere-else).
 
 ```yaml

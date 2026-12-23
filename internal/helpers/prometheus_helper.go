@@ -711,6 +711,14 @@ func (mrs *MonitoringRuleSet) createMultiBurnRateAlert(
 	}
 }
 
+// OwnedLabels are the labels of the objects Prometheus Operator selects.
+func OwnedLabels(slo *openslov1.SLO) map[string]string {
+	return mergeLabels(slo.Labels, map[string]string{
+		LabelManagedBy: LabelManagedByValue,
+		LabelSLOName:   slo.Name,
+	})
+}
+
 func CreatePrometheusRule(slo *openslov1.SLO, sli *openslov1.SLI) (*monitoringv1.PrometheusRule, error) {
 	baseWindow := model.Duration(config.Cfg.DefaultBaseWindow).String()
 	if slo.ObjectMeta.Annotations[annotationBaseWindow] != "" {
@@ -736,12 +744,9 @@ func CreatePrometheusRule(slo *openslov1.SLO, sli *openslov1.SLI) (*monitoringv1
 	}
 
 	objectMeta := metav1.ObjectMeta{
-		Name:      slo.Name,
-		Namespace: slo.Namespace,
-		Labels: mergeLabels(slo.Labels, map[string]string{
-			LabelManagedBy: LabelManagedByValue,
-			LabelSLOName:   slo.Name,
-		}),
+		Name:            slo.Name,
+		Namespace:       slo.Namespace,
+		Labels:          OwnedLabels(slo),
 		Annotations:     slo.Annotations,
 		OwnerReferences: ownerRef,
 	}
